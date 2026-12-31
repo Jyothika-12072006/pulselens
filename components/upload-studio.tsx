@@ -56,7 +56,7 @@ export function UploadStudio({
 
   const raw = useMemo(() => (parsed ? mapRows(parsed, roles) : []), [parsed, roles]);
   const health = useMemo(() => auditHealth(raw), [raw]);
-  const cleaned = useMemo(() => cleanRecords(raw), [raw]);
+  const cleaned = useMemo(() => cleanRecords(raw, datasetType), [raw, datasetType]);
 
   function ingest(text: string, fallbackName?: string) {
     const result = parseCSV(text);

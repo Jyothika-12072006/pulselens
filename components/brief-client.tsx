@@ -8,7 +8,6 @@ import { getSupabase, isSupabaseConfigured } from "@/lib/supabase";
 import * as api from "@/lib/api";
 import { getDemoBrief } from "@/lib/demo-data";
 import { formatDate } from "@/lib/format";
-import { buildPainPoints, buildStrengths } from "@/lib/analytics";
 import {
   EMAIL_RE,
   clearViewer,
@@ -339,8 +338,6 @@ function BriefView({
   const analysis = brief.analysis!;
   const rows = brief.rows ?? [];
   const company = analysis.company_name || "your team";
-  const strengths = buildStrengths(rows);
-  const painPoints = buildPainPoints(rows);
   const isSpend = analysis.dataset_type === "personal";
   const recommendations = (analysis.analyst_recommendations ?? []).filter((r) => r.trim());
 
@@ -405,23 +402,6 @@ function BriefView({
         </section>
       )}
 
-      {!isSpend && (
-        <div className="mt-6 grid gap-4 md:grid-cols-2">
-          <TopList
-            title="Top 3 Strengths"
-            tone="positive"
-            items={strengths}
-            empty="No standout strengths in this dataset yet."
-          />
-          <TopList
-            title="Top 3 Recurring Pain Points"
-            tone="negative"
-            items={painPoints}
-            empty="No recurring pain points detected."
-          />
-        </div>
-      )}
-
       <div className="mt-6">
         <InsightBoard rows={rows} datasetType={analysis.dataset_type} mode="brief" />
       </div>
@@ -434,40 +414,6 @@ function BriefView({
         <span className="text-xs">Private brief · Views counted</span>
       </footer>
     </main>
-  );
-}
-
-function TopList({
-  title,
-  tone,
-  items,
-  empty,
-}: {
-  title: string;
-  tone: "positive" | "negative";
-  items: { phrase: string; count: number }[];
-  empty: string;
-}) {
-  const badge = tone === "positive" ? "bg-emerald-500" : "bg-red-500";
-  return (
-    <section className="card p-5">
-      <h2 className="text-sm font-semibold text-gray-900 dark:text-white">{title}</h2>
-      {items.length === 0 ? (
-        <p className="mt-4 text-sm text-gray-400 dark:text-slate-500">{empty}</p>
-      ) : (
-        <ol className="mt-4 space-y-3">
-          {items.map((it, i) => (
-            <li key={it.phrase} className="flex items-center gap-3">
-              <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-xs font-semibold text-white ${badge}`}>{i + 1}</span>
-              <span className="flex-1 truncate text-sm font-medium capitalize text-gray-900 dark:text-slate-100">{it.phrase}</span>
-              <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs tabular-nums text-gray-600 dark:bg-slate-800 dark:text-slate-300">
-                {it.count} mentions
-              </span>
-            </li>
-          ))}
-        </ol>
-      )}
-    </section>
   );
 }
 

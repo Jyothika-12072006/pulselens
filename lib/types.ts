@@ -116,10 +116,15 @@ export interface ParsedCSV {
 
 export interface RawRecord {
   date: string | null;
+  /** The date cell exactly as it appeared in the CSV, before it was truncated to a day. */
+  rawDate?: string;
   value: number | null;
   platform: string;
+  /** Empty when the CSV has no mapped Category column; cleaning fills it in. */
   category: string;
   text: string;
+  /** Every cell of the source row joined together. Two rows are duplicates only when this matches. */
+  rowKey?: string;
 }
 
 export interface ColumnDetection {
@@ -130,10 +135,13 @@ export interface ColumnDetection {
 export interface DataHealth {
   score: number;
   totalRows: number;
+  /** Rows with a duplicate, missing value, blank text, or broken whitespace (each row counted once). */
+  affectedRows: number;
   duplicates: number;
   missingValues: number;
   blankText: number;
   messyWhitespace: number;
+  /** ALL-CAPS rows. A minor warning that is not part of the score. */
   messyCasing: number;
   issues: string[];
 }

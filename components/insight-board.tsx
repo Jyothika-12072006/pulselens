@@ -15,6 +15,7 @@ import type { AnalysisRow, DatasetType, Sentiment, TimePoint } from "@/lib/types
 import { buildCategoryBreakdown, buildKeywordMentions, buildPainPoints, buildRatingDistribution, buildStrengths, buildTimeSeries, buildTopPhrases, computeOverview, rowMatchesPhrase, searchRows } from "@/lib/analytics";
 import { toCSV, type CleanRecord } from "@/lib/csv";
 import { formatCurrency, formatDate, formatNumber } from "@/lib/format";
+import { triggerPolarity } from "@/lib/sentiment";
 import {
   CategoryBarChart,
   RatingDistribution,
@@ -465,29 +466,38 @@ function escapeRegExp(s: string) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** Renders quote text with trigger keywords (amber) and the active phrase (brand) highlighted. */
+const MARK_TONE = {
+  phrase: "rounded px-0.5 bg-brand-200/80 text-brand-900 dark:bg-brand-500/40 dark:text-brand-50",
+  positive: "rounded px-0.5 bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-200",
+  negative: "rounded px-0.5 bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-200",
+} as const;
+
+/**
+ * Renders quote text with the active phrase (brand) and sentiment trigger words
+ * highlighted: positive in subtle emerald, negative in subtle rose.
+ */
 function Highlighted({ text, keywords, phrase }: { text: string; keywords: string[]; phrase: string | null }) {
-  const terms = [...(phrase ? [phrase] : []), ...keywords.filter((k) => k.length > 2)]
-    .map((t) => t.trim())
-    .filter(Boolean)
-    .sort((a, b) => b.length - a.length);
-  if (!terms.length || !text) return <span className="text-gray-700 dark:text-slate-300">{text}</span>;
-  const re = new RegExp(`(${terms.map(escapeRegExp).join("|")})`, "gi");
+  const toneOf = new Map<string, keyof typeof MARK_TONE>();
+  for (const k of keywords) {
+    const term = k.trim().toLowerCase();
+    const tone = triggerPolarity(term);
+    if (term && tone) toneOf.set(term, tone);
+  }
+  if (phrase) toneOf.set(phrase.toLowerCase(), "phrase");
+  if (toneOf.size === 0 || !text) return <span className="text-gray-700 dark:text-slate-300">{text}</span>;
+
+  const terms = [...toneOf.keys()].sort((a, b) => b.length - a.length);
+  // Whole-word matches only, so "fast" does not highlight inside "breakfast".
+  // Plain \b is used instead of lookbehind, which older mobile Safari cannot parse.
+  const re = new RegExp(`(\\b(?:${terms.map(escapeRegExp).join("|")})\\b)`, "gi");
   const parts = text.split(re);
   return (
     <span className="text-gray-700 dark:text-slate-300">
       {parts.map((part, i) => {
         if (i % 2 === 0) return <Fragment key={i}>{part}</Fragment>;
-        const isPhrase = phrase !== null && part.toLowerCase() === phrase.toLowerCase();
+        const tone = toneOf.get(part.toLowerCase()) ?? "phrase";
         return (
-          <mark
-            key={i}
-            className={`rounded px-0.5 text-inherit ${
-              isPhrase
-                ? "bg-brand-200/80 text-brand-900 dark:bg-brand-500/40 dark:text-brand-50"
-                : "bg-amber-200/70 dark:bg-amber-500/30"
-            }`}
-          >
+          <mark key={i} className={`${MARK_TONE[tone]} text-inherit`}>
             {part}
           </mark>
         );

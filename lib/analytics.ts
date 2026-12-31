@@ -7,7 +7,7 @@ import type {
   SentimentBreakdown,
   TimePoint,
 } from "./types";
-import { extractPhrases, topPhrasesBySentiment } from "./sentiment";
+import { extractPhrases, topPhrasesBySentiment, triggerPolarity } from "./sentiment";
 
 export interface Overview {
   totalRows: number;
@@ -182,19 +182,24 @@ export function buildPainPoints(rows: AnalysisRow[]): Insight[] {
   );
 }
 
+/**
+ * Trigger keywords: only real sentiment words, each coloured by its own polarity.
+ * Generic words stored by older uploads (time, day, every, what) are dropped here.
+ */
 export function buildKeywordMentions(rows: AnalysisRow[], limit = 12): KeywordMention[] {
   const map = new Map<string, { count: number; sentiment: Sentiment }>();
   for (const r of rows) {
     for (const kw of r.keywords || []) {
-      if (kw.length < 3) continue;
-      const e = map.get(kw) || { count: 0, sentiment: r.sentiment };
+      const sentiment = triggerPolarity(kw);
+      if (!sentiment) continue;
+      const e = map.get(kw) || { count: 0, sentiment };
       e.count++;
       map.set(kw, e);
     }
   }
   return [...map.entries()]
     .map(([keyword, e]) => ({ keyword, count: e.count, sentiment: e.sentiment }))
-    .sort((a, b) => b.count - a.count)
+    .sort((a, b) => b.count - a.count || a.keyword.localeCompare(b.keyword))
     .slice(0, limit);
 }
 

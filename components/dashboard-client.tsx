@@ -170,7 +170,7 @@ export function DashboardClient() {
       );
       const { cleanRecords } = await import("@/lib/csv");
       const reviews = cleanRecords(generateSampleReviews()).records;
-      const expenses = cleanRecords(generateSampleExpenses()).records;
+      const expenses = cleanRecords(generateSampleExpenses(), "personal").records;
       await api.seedSampleDatasets(
         sb,
         reviews,

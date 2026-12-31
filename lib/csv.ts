@@ -1,11 +1,13 @@
 import type {
   ColumnRole,
   DataHealth,
+  DatasetType,
   ParsedCSV,
   RawRecord,
   Sentiment,
 } from "./types";
-import { analyzeSentiment, extractKeywords, tokenize } from "./sentiment";
+import { analyzeSentiment, extractKeywords } from "./sentiment";
+import { categorizeReview, GENERAL_TOPIC } from "./topics";
 
 /* ------------------------------------------------------------------ */
 /* CSV parsing                                                         */
@@ -122,6 +124,11 @@ export function detectColumnRoles(headers: string[], rows: string[][]): ColumnRo
   return roles;
 }
 
+/** Whitespace-normalised join of every cell in a row, used for exact-duplicate checks. */
+function rowKeyOf(cells: string[]): string {
+  return cells.map((c) => c.trim().replace(/\s+/g, " ")).join("\u001f");
+}
+
 export function mapRows(
   parsed: ParsedCSV,
   roles: ColumnRole[]
@@ -136,35 +143,71 @@ export function mapRows(
   return parsed.rows.map((r) => {
     const rawValue = valueIdx >= 0 ? (r[valueIdx] ?? "").trim() : "";
     const value = rawValue === "" ? null : Number(rawValue.replace(/[₹$,]/g, ""));
+    const rawDate = dateIdx >= 0 ? (r[dateIdx] ?? "").trim() : "";
     return {
-      date: dateIdx >= 0 ? normalizeDate(r[dateIdx] ?? "") : null,
+      date: normalizeDate(rawDate),
+      rawDate,
       value: value !== null && Number.isNaN(value) ? null : value,
       platform: platformIdx >= 0 ? (r[platformIdx] ?? "").trim() : "",
-      category: categoryIdx >= 0 ? (r[categoryIdx] ?? "").trim() || "General" : "General",
+      // Left empty when no Category column is mapped. cleanRecords assigns a topic.
+      category: categoryIdx >= 0 ? (r[categoryIdx] ?? "").trim() : "",
       text: textIdx >= 0 ? (r[textIdx] ?? "").trim() : "",
+      rowKey: rowKeyOf(r),
     };
   });
 }
 
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+function isRealDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1) return false;
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return day <= lastDay;
+}
+
+/**
+ * Normalises a date cell to ISO `YYYY-MM-DD`. Accepts ISO, day-first
+ * `DD-MM-YYYY` / `DD/MM/YYYY`, two-digit years, and an optional trailing time
+ * (`15-10-2026 04:55`, `15/10/2026 4:55:12 PM`). Returns null when the value
+ * cannot be read as a real calendar date.
+ */
 export function normalizeDate(input: string): string | null {
   const raw = input.trim();
   if (!raw) return null;
+
+  // Drop a trailing time: "15-10-2026 04:55", "2026-10-15T04:55:00Z", "15/10/2026 4:55:12 PM".
+  const datePart = raw
+    .replace(
+      /[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*[ap]\.?m\.?)?(?:\s*(?:z|[+-]\d{2}:?\d{2}))?$/i,
+      ""
+    )
+    .trim();
+
   // YYYY-MM-DD or YYYY/MM/DD
-  const iso = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  const iso = datePart.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
   if (iso) {
-    return `${iso[1]}-${iso[2].padStart(2, "0")}-${iso[3].padStart(2, "0")}`;
+    const year = Number(iso[1]);
+    const month = Number(iso[2]);
+    const day = Number(iso[3]);
+    return isRealDate(year, month, day) ? `${year}-${pad2(month)}-${pad2(day)}` : null;
   }
-  // DD/MM/YYYY or MM/DD/YYYY (assume DD/MM when first part > 12)
-  const dmy = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+
+  // DD-MM-YYYY or DD/MM/YYYY, day first. If the first part cannot be a day
+  // but the second can be (10/15/2026), read it as MM/DD/YYYY instead.
+  const dmy = datePart.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})$/);
   if (dmy) {
-    let a = Number(dmy[1]);
-    let b = Number(dmy[2]);
-    if (a > 12 && b <= 12) [a, b] = [b, a];
-    return `${dmy[3]}-${String(b).padStart(2, "0")}-${String(a).padStart(2, "0")}`;
+    let day = Number(dmy[1]);
+    let month = Number(dmy[2]);
+    const year = dmy[3].length === 2 ? 2000 + Number(dmy[3]) : Number(dmy[3]);
+    if (month > 12 && day <= 12) [day, month] = [month, day];
+    return isRealDate(year, month, day) ? `${year}-${pad2(month)}-${pad2(day)}` : null;
   }
-  const d = new Date(raw);
-  if (!Number.isNaN(d.getTime())) {
-    return d.toISOString().slice(0, 10);
+
+  // Named months and other formats. Use local calendar parts, because
+  // toISOString would shift an IST midnight back to the previous UTC day.
+  const parsed = new Date(raw);
+  if (!Number.isNaN(parsed.getTime())) {
+    return `${parsed.getFullYear()}-${pad2(parsed.getMonth() + 1)}-${pad2(parsed.getDate())}`;
   }
   return null;
 }
@@ -175,12 +218,30 @@ export function normalizeDate(input: string): string | null {
 
 const collapse = (s: string) => s.replace(/\s+/g, " ").trim();
 
-function isMessyCasing(text: string): boolean {
+/** Truly broken whitespace: tabs, non-breaking or zero-width characters, or runs of 3+ spaces. */
+const BROKEN_WHITESPACE = /[\t\u00a0\u200b-\u200d\ufeff]|[ ]{3,}/;
+
+export function hasBrokenWhitespace(text: string): boolean {
+  return BROKEN_WHITESPACE.test(text);
+}
+
+/** ALL-CAPS shouting: at least 6 letters, more than 85% of them uppercase. */
+export function isAllCapsShouting(text: string): boolean {
   const letters = text.replace(/[^a-zA-Z]/g, "");
   if (letters.length < 6) return false;
-  const upper = letters.replace(/[^A-Z]/g, "").length / letters.length;
-  const lower = letters.replace(/[^a-z]/g, "").length / letters.length;
-  return upper > 0.85 || lower > 0.98;
+  const upper = letters.replace(/[^A-Z]/g, "").length;
+  return upper / letters.length > 0.85;
+}
+
+/**
+ * Exact-duplicate key. Two rows are duplicates only when every CSV cell matches,
+ * including the original timestamp. Different customers who leave the same short
+ * review on the same day therefore stay separate.
+ */
+function dedupeKey(r: RawRecord): string {
+  if (r.rowKey !== undefined) return r.rowKey;
+  // Records without a source row (for example generated samples) use every field they have.
+  return [r.rawDate ?? r.date ?? "", r.value ?? "", collapse(r.text), r.platform, r.category].join("\u001f");
 }
 
 export function auditHealth(raw: RawRecord[]): DataHealth {
@@ -189,45 +250,49 @@ export function auditHealth(raw: RawRecord[]): DataHealth {
   let blankText = 0;
   let messyWhitespace = 0;
   let messyCasing = 0;
+  let affectedRows = 0;
   const seen = new Set<string>();
 
   for (const r of raw) {
-    if (r.value === null) missingValues++;
-    if (!r.text) blankText++;
-    if (r.text && r.text !== collapse(r.text)) messyWhitespace++;
-    if (r.text && isMessyCasing(r.text)) messyCasing++;
+    const text = r.text.trim();
+    const key = dedupeKey(r);
+    const isDuplicate = seen.has(key);
+    seen.add(key);
 
-    const key = [
-      r.date ?? "",
-      r.value ?? "",
-      collapse(r.text).toLowerCase(),
-      r.platform.toLowerCase(),
-      r.category.toLowerCase(),
-    ].join("|");
-    if (seen.has(key)) duplicates++;
-    else seen.add(key);
+    const missing = r.value === null;
+    const blank = text === "";
+    const whitespace = !blank && hasBrokenWhitespace(text);
+    const shouting = !blank && isAllCapsShouting(text);
+
+    if (isDuplicate) duplicates++;
+    if (missing) missingValues++;
+    if (blank) blankText++;
+    if (whitespace) messyWhitespace++;
+    if (shouting) messyCasing++;
+
+    // Casing is a minor warning and is not part of the score.
+    if (isDuplicate || missing || blank || whitespace) affectedRows++;
   }
 
-  const total = Math.max(raw.length, 1);
-  const penalty =
-    duplicates * 6 +
-    missingValues * 8 +
-    blankText * 10 +
-    messyWhitespace * 2 +
-    messyCasing * 1;
-  const score = Math.max(0, Math.round(100 - (penalty / total) * 100));
+  const totalRows = raw.length;
+  const score =
+    totalRows === 0
+      ? 100
+      : Math.max(0, Math.round(((totalRows - affectedRows) / totalRows) * 100));
 
+  const plural = (n: number) => (n > 1 ? "s" : "");
   const issues: string[] = [];
-  if (duplicates) issues.push(`${duplicates} exact duplicate row${duplicates > 1 ? "s" : ""} detected`);
-  if (missingValues) issues.push(`${missingValues} row${missingValues > 1 ? "s" : ""} missing a rating/amount value`);
-  if (blankText) issues.push(`${blankText} row${blankText > 1 ? "s" : ""} with blank text`);
-  if (messyWhitespace) issues.push(`${messyWhitespace} row${messyWhitespace > 1 ? "s" : ""} with messy whitespace`);
-  if (messyCasing) issues.push(`${messyCasing} row${messyCasing > 1 ? "s" : ""} with inconsistent casing`);
+  if (duplicates) issues.push(`${duplicates} exact duplicate row${plural(duplicates)} (identical in every column)`);
+  if (missingValues) issues.push(`${missingValues} row${plural(missingValues)} missing a rating/amount value`);
+  if (blankText) issues.push(`${blankText} row${plural(blankText)} with blank text`);
+  if (messyWhitespace) issues.push(`${messyWhitespace} row${plural(messyWhitespace)} with broken whitespace (tabs or 3+ spaces)`);
+  if (messyCasing) issues.push(`${messyCasing} row${plural(messyCasing)} in ALL CAPS (minor warning, not scored)`);
   if (issues.length === 0) issues.push("No issues detected — this dataset looks clean.");
 
   return {
     score,
-    totalRows: raw.length,
+    totalRows,
+    affectedRows,
     duplicates,
     missingValues,
     blankText,
@@ -259,35 +324,56 @@ function normalizeText(text: string): string {
   return t;
 }
 
-export function cleanRecords(raw: RawRecord[]): {
+/** Star rating → sentiment, used when the lexicon finds no signal in a review. */
+function sentimentFromRating(rating: number): Sentiment {
+  if (rating >= 4) return "positive";
+  if (rating <= 2) return "negative";
+  return "neutral";
+}
+
+/**
+ * Cleans and enriches raw rows. For `reviews` datasets:
+ * - Rows with no Category column are assigned a topic by keyword rules.
+ * - A review with a zero lexicon score takes its sentiment from the star rating.
+ */
+export function cleanRecords(
+  raw: RawRecord[],
+  datasetType: DatasetType = "reviews"
+): {
   records: CleanRecord[];
   health: DataHealth;
 } {
   const health = auditHealth(raw);
   const seen = new Set<string>();
   const records: CleanRecord[] = [];
+  const isReviews = datasetType === "reviews";
 
   for (const r of raw) {
     const text = normalizeText(r.text);
     const platform = collapse(r.platform) || "Unknown";
-    const category = collapse(r.category) || "General";
     const value = r.value;
 
     // Drop unusable rows: blank text or a missing numeric value.
     if (!text || value === null) continue;
 
-    const key = [r.date ?? "", value, text.toLowerCase(), platform.toLowerCase(), category.toLowerCase()].join("|");
+    const key = dedupeKey(r);
     if (seen.has(key)) continue;
     seen.add(key);
 
-    const result = analyzeSentiment(text);
+    const lexicon = analyzeSentiment(text);
+    const sentiment: Sentiment =
+      isReviews && lexicon.score === 0 ? sentimentFromRating(value) : lexicon.sentiment;
+
+    const category =
+      collapse(r.category) || (isReviews ? categorizeReview(text) : GENERAL_TOPIC);
+
     records.push({
       date: r.date,
       value,
       platform,
       category,
       text,
-      sentiment: result.sentiment,
+      sentiment,
       keywords: extractKeywords(text),
       is_cleaned: true,
     });
@@ -329,19 +415,4 @@ export function toCSV(rows: CleanRecord[]): string {
     ].join(",")
   );
   return [header.join(","), ...lines].join("\n");
-}
-
-export function highlightKeywords(text: string, keywords: string[]): string {
-  if (!keywords.length) return text;
-  const escaped = keywords
-    .filter((k) => k.length > 2)
-    .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-    .sort((a, b) => b.length - a.length);
-  if (!escaped.length) return text;
-  const re = new RegExp(`\\b(${escaped.join("|")})\\b`, "gi");
-  return text.replace(re, "«$1»");
-}
-
-export function tokenizeText(text: string): string[] {
-  return tokenize(text);
 }
