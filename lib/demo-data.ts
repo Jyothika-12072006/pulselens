@@ -19,6 +19,8 @@ function buildDemo(): { analysis: Analysis; rows: AnalysisRow[] } {
     share_token: "demotoken000000000000",
     is_shared: true,
     access_pin: null,
+    require_checkin: false,
+    analyst_recommendations: [],
     view_count: 12,
     last_viewed_at: new Date().toISOString(),
     quality_summary: {},

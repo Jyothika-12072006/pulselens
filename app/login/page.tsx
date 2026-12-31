@@ -1,7 +1,12 @@
 import { AuthForm } from "@/components/auth-form";
 
-export const metadata = { title: "Sign in" };
+export const metadata = { title: "Admin sign in" };
 
-export default function LoginPage() {
-  return <AuthForm />;
+export default async function LoginPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ mode?: string }>;
+}) {
+  const { mode } = await searchParams;
+  return <AuthForm resetMode={mode === "reset"} />;
 }

@@ -14,7 +14,7 @@ create extension if not exists pgcrypto;
 -- ---------------------------------------------------------------------------
 create table if not exists public.analyses (
   id               uuid primary key default gen_random_uuid(),
-  user_id          uuid not null references auth.users(id) on delete cascade,
+  user_id          uuid not null default auth.uid() references auth.users(id) on delete cascade,
   title            text not null,
   company_name     text not null default '',
   dataset_type     text not null check (dataset_type in ('reviews', 'personal')),
@@ -22,12 +22,26 @@ create table if not exists public.analyses (
   share_token      text unique not null,
   is_shared        boolean not null default false,
   access_pin       text null,
+  require_checkin  boolean not null default false,
+  analyst_recommendations text[] not null default '{}',
   view_count       integer not null default 0,
   last_viewed_at   timestamptz null,
   quality_summary  jsonb default '{}'::jsonb,
   created_at       timestamptz not null default now(),
   updated_at       timestamptz not null default now()
 );
+
+-- Upgrade path for databases created before these columns existed (additive only).
+alter table public.analyses alter column user_id set default auth.uid();
+alter table public.analyses add column if not exists require_checkin boolean not null default false;
+alter table public.analyses add column if not exists analyst_recommendations text[] not null default '{}';
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'analyses_recommendations_max3') then
+    alter table public.analyses
+      add constraint analyses_recommendations_max3 check (cardinality(analyst_recommendations) <= 3);
+  end if;
+end $$;
 
 create table if not exists public.analysis_rows (
   id                 uuid primary key default gen_random_uuid(),
@@ -252,16 +266,17 @@ security definer
 set search_path = public
 as $$
 declare
-  a          public.analyses%rowtype;
-  v_name     text := left(btrim(coalesce(p_viewer_name, '')), 120);
-  v_email    text := lower(left(btrim(coalesce(p_viewer_email, '')), 254));
-  v_company  text := left(btrim(coalesce(p_viewer_company, '')), 160);
-  v_device   text := left(coalesce(nullif(btrim(coalesce(p_device_type, '')), ''), 'Desktop'), 30);
-  pin_set    boolean;
-  pin_ok     boolean;
-  rows_json  jsonb;
-  meta       jsonb;
-  cr         jsonb;
+  a           public.analyses%rowtype;
+  v_name      text := left(btrim(coalesce(p_viewer_name, '')), 120);
+  v_email     text := lower(left(btrim(coalesce(p_viewer_email, '')), 254));
+  v_company   text := left(btrim(coalesce(p_viewer_company, '')), 160);
+  v_device    text := left(coalesce(nullif(btrim(coalesce(p_device_type, '')), ''), 'Desktop'), 30);
+  pin_set     boolean;
+  pin_ok      boolean;
+  identity_ok boolean;
+  rows_json   jsonb;
+  meta        jsonb;
+  cr          jsonb;
 begin
   if p_token is null or length(p_token) = 0 then
     return jsonb_build_object('found', false);
@@ -276,23 +291,28 @@ begin
     return jsonb_build_object('found', false);
   end if;
 
-  pin_set := a.access_pin is not null and a.access_pin <> '';
-  pin_ok  := (not pin_set) or (p_pin is not null and p_pin = a.access_pin);
+  pin_set     := a.access_pin is not null and a.access_pin <> '';
+  pin_ok      := (not pin_set) or (p_pin is not null and p_pin = a.access_pin);
+  identity_ok := v_name <> '' and v_email ~ '^[^@[:space:]]+@[^@[:space:]]+[.][^@[:space:]]+$';
 
-  if v_name = '' or v_email !~ '^[^@\s]+@[^@\s]+\.[^@\s]+$' or not pin_ok then
+  -- Gate only when a toggle is on. With both off, the brief opens straight away.
+  if (not pin_ok) or (a.require_checkin and not identity_ok) then
     return jsonb_build_object(
       'found', true,
       'requires_checkin', true,
       'requires_pin', pin_set,
+      'requires_identity', a.require_checkin,
       'pin_invalid', (pin_set and p_pin is not null and p_pin <> '' and not pin_ok),
       'company_name', a.company_name,
       'title', a.title
     );
   end if;
 
-  -- Valid visitor: log who saw it and count the view.
-  insert into public.brief_views (analysis_id, viewer_name, viewer_email, viewer_company, device_type)
-  values (a.id, v_name, v_email, v_company, v_device);
+  -- Identified visitors are recorded for the admin. Every open counts as a view.
+  if identity_ok then
+    insert into public.brief_views (analysis_id, viewer_name, viewer_email, viewer_company, device_type)
+    values (a.id, v_name, v_email, v_company, v_device);
+  end if;
 
   update public.analyses
      set view_count = view_count + 1,
@@ -318,12 +338,13 @@ begin
          ) order by c.created_at desc), '[]'::jsonb)
     into cr
   from public.change_requests c
-  where c.analysis_id = a.id and lower(c.requester_email) = v_email;
+  where c.analysis_id = a.id and identity_ok and lower(c.requester_email) = v_email;
 
   return jsonb_build_object(
     'found', true,
     'requires_checkin', false,
     'requires_pin', pin_set,
+    'requires_identity', a.require_checkin,
     'analysis', meta,
     'rows', rows_json,
     'change_requests', cr,

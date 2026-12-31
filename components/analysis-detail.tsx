@@ -23,6 +23,19 @@ import { formatDateTime, timeAgo } from "@/lib/format";
 import { InsightBoard } from "./insight-board";
 import { WhoViewed } from "./who-viewed";
 
+const RECOMMENDATION_PLACEHOLDERS = [
+  "1. e.g. Fix the sync failures behind most one-star reviews (owner: Engineering, by Q1)",
+  "2. e.g. Add a guided setup step in the first session to lift week-one activation",
+  "3. e.g. Review pricing complaints with Sales before the next plan change",
+];
+
+/** Always three editable slots, so the numbering stays stable. */
+function padRecommendations(list: string[] | null | undefined): string[] {
+  const out = [...(list ?? [])].slice(0, 3);
+  while (out.length < 3) out.push("");
+  return out;
+}
+
 export function AnalysisDetail({
   analysis,
   rows,
@@ -43,6 +56,8 @@ export function AnalysisDetail({
   const [note, setNote] = useState(analysis.analyst_note ?? "");
   const [isShared, setIsShared] = useState(analysis.is_shared);
   const [pin, setPin] = useState(analysis.access_pin ?? "");
+  const [requireCheckin, setRequireCheckin] = useState(analysis.require_checkin ?? false);
+  const [recs, setRecs] = useState<string[]>(() => padRecommendations(analysis.analyst_recommendations));
   const [saving, setSaving] = useState<null | "meta" | "share">(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
@@ -53,8 +68,13 @@ export function AnalysisDetail({
   const demo = !isSupabaseConfigured;
   const briefPath = `/brief/${analysis.share_token}`;
   const briefUrl = `${origin}${briefPath}`;
+  const cleanRecs = recs.map((r) => r.trim()).filter(Boolean);
+  const savedRecs = (analysis.analyst_recommendations ?? []).join("\n");
   const dirtyMeta =
-    title !== analysis.title || company !== analysis.company_name || note !== (analysis.analyst_note ?? "");
+    title !== analysis.title ||
+    company !== analysis.company_name ||
+    note !== (analysis.analyst_note ?? "") ||
+    cleanRecs.join("\n") !== savedRecs;
   const pinValid = pin === "" || /^\d{4}$/.test(pin);
 
   useEffect(() => {
@@ -68,6 +88,8 @@ export function AnalysisDetail({
     setNote(analysis.analyst_note ?? "");
     setIsShared(analysis.is_shared);
     setPin(analysis.access_pin ?? "");
+    setRequireCheckin(analysis.require_checkin ?? false);
+    setRecs(padRecommendations(analysis.analyst_recommendations));
   }, [analysis]);
 
   async function saveMeta() {
@@ -80,6 +102,7 @@ export function AnalysisDetail({
         title: title.trim() || analysis.title,
         company_name: company.trim(),
         analyst_note: note.trim(),
+        analyst_recommendations: cleanRecs.slice(0, 3),
       });
       setSavedAt(Date.now());
       onRefresh();
@@ -90,7 +113,7 @@ export function AnalysisDetail({
     }
   }
 
-  async function saveShare(next: { is_shared?: boolean; access_pin?: string | null }) {
+  async function saveShare(next: { is_shared?: boolean; access_pin?: string | null; require_checkin?: boolean }) {
     const sb = getSupabase();
     if (!sb) return;
     setSaving("share");
@@ -110,6 +133,12 @@ export function AnalysisDetail({
     const next = !isShared;
     setIsShared(next);
     await saveShare({ is_shared: next });
+  }
+
+  async function toggleCheckin() {
+    const next = !requireCheckin;
+    setRequireCheckin(next);
+    await saveShare({ require_checkin: next });
   }
 
   async function savePin() {
@@ -218,7 +247,7 @@ export function AnalysisDetail({
               <Eye className="h-3 w-3" /> Views: {analysis.view_count}
             </span>
             <p className="text-xs leading-relaxed text-gray-500 dark:text-slate-400">
-              Views increase each time the executive brief is unlocked. Counts refresh when you press Refresh.
+              Every open counts as a view and updates “last opened”. Counts refresh when you press Refresh.
             </p>
           </div>
 
@@ -237,6 +266,24 @@ export function AnalysisDetail({
                 className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition disabled:opacity-50 ${isShared ? "bg-brand-600" : "bg-gray-300 dark:bg-slate-700"}`}
               >
                 <span className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${isShared ? "translate-x-5" : "translate-x-0.5"}`} />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between rounded-xl border border-gray-200 px-4 py-3 dark:border-slate-800">
+              <div className="pr-3">
+                <div className="text-sm font-medium text-gray-900 dark:text-white">Require visitor check-in</div>
+                <div className="text-xs text-gray-500 dark:text-slate-400">
+                  {requireCheckin ? "Visitors give a name and work email before opening." : "Off: the brief opens in one click."}
+                </div>
+              </div>
+              <button
+                role="switch"
+                aria-checked={requireCheckin}
+                disabled={demo || saving === "share"}
+                onClick={toggleCheckin}
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition disabled:opacity-50 ${requireCheckin ? "bg-brand-600" : "bg-gray-300 dark:bg-slate-700"}`}
+              >
+                <span className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${requireCheckin ? "translate-x-5" : "translate-x-0.5"}`} />
               </button>
             </div>
 
@@ -293,7 +340,36 @@ export function AnalysisDetail({
             </div>
             <div>
               <label className="label" htmlFor="note">Analyst key takeaway</label>
-              <textarea id="note" rows={3} className="input" value={note} onChange={(e) => setNote(e.target.value)} disabled={demo} placeholder="The one insight your CEO should read first." />
+              <textarea id="note" rows={3} className="input" value={note} onChange={(e) => setNote(e.target.value)} disabled={demo} placeholder="In your own words: the one insight the CEO should read first." />
+            </div>
+            <div>
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="label mb-0">Your 3 recommendations</span>
+                <span className="text-[11px] tabular-nums text-gray-400 dark:text-slate-500">{cleanRecs.length}/3</span>
+              </div>
+              <ol className="space-y-2">
+                {recs.map((r, i) => (
+                  <li key={i} className="flex items-start gap-2">
+                    <span className="mt-2 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-brand-600 text-xs font-semibold text-white">
+                      {i + 1}
+                    </span>
+                    <input
+                      aria-label={`Recommendation ${i + 1}`}
+                      className="input"
+                      value={r}
+                      maxLength={240}
+                      disabled={demo}
+                      placeholder={RECOMMENDATION_PLACEHOLDERS[i]}
+                      onChange={(e) =>
+                        setRecs((prev) => prev.map((v, j) => (j === i ? e.target.value : v)))
+                      }
+                    />
+                  </li>
+                ))}
+              </ol>
+              <p className="mt-1.5 text-xs text-gray-500 dark:text-slate-400">
+                One actionable step each: what to do, who owns it, and the result you expect. They appear on the brief above the charts.
+              </p>
             </div>
             <button onClick={saveMeta} disabled={demo || !dirtyMeta || saving === "meta"} className="btn-primary w-full">
               {saving === "meta" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
@@ -309,7 +385,7 @@ export function AnalysisDetail({
       </section>
 
       {/* Who viewed this brief */}
-      <WhoViewed analysisId={analysis.id} viewCount={analysis.view_count} />
+      <WhoViewed analysisId={analysis.id} viewCount={analysis.view_count} requireCheckin={analysis.require_checkin ?? false} />
 
       {/* Analytics */}
       {loadingRows && rows.length === 0 ? (

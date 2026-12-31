@@ -3,63 +3,84 @@
 import { useEffect, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AlertTriangle, ArrowRight, CheckCircle2, Info, KeyRound, Loader2, Mail, ShieldCheck } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  Info,
+  KeyRound,
+  Loader2,
+  Lock,
+  Mail,
+  ShieldCheck,
+} from "lucide-react";
 import { getSupabase, isSupabaseConfigured } from "@/lib/supabase";
 import { ADMIN_EMAIL, ADMIN_ONLY_NOTICE, isAdminEmail } from "@/lib/admin";
 import { EMAIL_RE } from "@/lib/viewer";
 import { ThemeToggle } from "./ThemeToggle";
 
 type Notice = { tone: "info" | "success" | "error"; text: string } | null;
-
-/** Supabase email OTP length is configured in the project; accept the common range. */
-const CODE_RE = /^\d{6,8}$/;
-const RESEND_SECONDS = 60;
+type View = "signin" | "reset-set";
 
 const NOT_ADMIN_MESSAGE = "This sign-in is for the authorized admin account only.";
+const MIN_PASSWORD = 8;
 
-function rateLimitMessage(): string {
-  return "Too many sign-in codes were requested for this address. Please wait about an hour, then request a new code. Check your spam folder for the latest one.";
-}
-
-function describeOtpError(err: unknown): string {
-  const e = err as { message?: string; status?: number; code?: string } | null;
+function describeAuthError(err: unknown): string {
+  const e = err as { message?: string; status?: number } | null;
   const msg = (e?.message ?? "").toLowerCase();
-  if (e?.status === 429 || e?.code === "over_email_send_rate_limit" || msg.includes("rate limit") || msg.includes("too many")) {
-    return rateLimitMessage();
+  if (msg.includes("invalid login credentials")) {
+    return "Incorrect email or password. If you have not set a password yet, use “Set / Reset Admin Password” below.";
   }
-  if (msg.includes("signups not allowed") || msg.includes("user not found") || msg.includes("not found")) {
-    return "No admin account exists for this address yet.";
+  if (e?.status === 429 || msg.includes("too many") || msg.includes("rate limit")) {
+    return "Too many attempts. Wait a few minutes, then try again.";
   }
   return e?.message || "Something went wrong. Please try again.";
 }
 
-export function AuthForm() {
+/**
+ * Single-admin sign-in with email and password. `resetMode` is set by
+ * /login?mode=reset, the page the password-reset email returns to.
+ */
+export function AuthForm({ resetMode = false }: { resetMode?: boolean }) {
   const router = useRouter();
-  const [step, setStep] = useState<"email" | "code">("email");
+  const [view] = useState<View>(resetMode ? "reset-set" : "signin");
   const [email, setEmail] = useState("");
-  const [code, setCode] = useState("");
+  const [password, setPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [cooldown, setCooldown] = useState(0);
+  const [hasRecovery, setHasRecovery] = useState<boolean | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
 
   const configured = isSupabaseConfigured;
   const adminReady = ADMIN_EMAIL.length > 0;
 
+  // Normal visit: an existing admin session goes straight to the dashboard.
   useEffect(() => {
     const sb = getSupabase();
-    if (!sb) return;
+    if (!sb || resetMode) return;
     sb.auth.getSession().then(({ data }) => {
       if (data.session && isAdminEmail(data.session.user.email)) router.replace("/dashboard");
     });
-  }, [router]);
+  }, [router, resetMode]);
 
+  // Reset visit: the reset link leaves a recovery session in the URL. Check for it.
   useEffect(() => {
-    if (cooldown <= 0) return;
-    const t = setTimeout(() => setCooldown((s) => s - 1), 1000);
-    return () => clearTimeout(t);
-  }, [cooldown]);
+    if (!resetMode) return;
+    const sb = getSupabase();
+    if (!sb) {
+      setHasRecovery(false);
+      return;
+    }
+    sb.auth.getSession().then(({ data }) => {
+      setHasRecovery(Boolean(data.session && isAdminEmail(data.session.user.email)));
+    });
+  }, [resetMode]);
 
-  /** Shared guard: reject anything that is not the admin address before Supabase is called. */
+  /** Rejects any address other than the admin before Supabase is called. */
   function checkAdminEmail(raw: string): string | null {
     const value = raw.trim().toLowerCase();
     if (!EMAIL_RE.test(value)) {
@@ -73,51 +94,20 @@ export function AuthForm() {
     return value;
   }
 
-  async function sendCode(addressOverride?: string) {
+  async function signIn(e: FormEvent) {
+    e.preventDefault();
     const sb = getSupabase();
     if (!sb) {
       setNotice({ tone: "error", text: "Supabase is not configured, so sign-in is unavailable in demo mode." });
       return;
     }
-    const address = checkAdminEmail(addressOverride ?? email);
+    const address = checkAdminEmail(email);
     if (!address) return;
 
     setLoading(true);
     setNotice(null);
     try {
-      const { error } = await sb.auth.signInWithOtp({
-        email: address,
-        options: { shouldCreateUser: false },
-      });
-      if (error) throw error;
-      setEmail(address);
-      setStep("code");
-      setCode("");
-      setCooldown(RESEND_SECONDS);
-      setNotice({ tone: "success", text: "We sent a one-time code to your admin inbox. It expires shortly." });
-    } catch (err) {
-      setNotice({ tone: "error", text: describeOtpError(err) });
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function verifyCode(e: FormEvent) {
-    e.preventDefault();
-    const sb = getSupabase();
-    if (!sb) return;
-    if (!CODE_RE.test(code.trim())) {
-      setNotice({ tone: "error", text: "Enter the one-time code from your email." });
-      return;
-    }
-    setLoading(true);
-    setNotice(null);
-    try {
-      const { data, error } = await sb.auth.verifyOtp({
-        email,
-        token: code.trim(),
-        type: "email",
-      });
+      const { data, error } = await sb.auth.signInWithPassword({ email: address, password });
       if (error) throw error;
       if (!data.session || !isAdminEmail(data.session.user.email)) {
         await sb.auth.signOut();
@@ -125,16 +115,69 @@ export function AuthForm() {
       }
       router.replace("/dashboard");
     } catch (err) {
-      setNotice({ tone: "error", text: err instanceof Error ? err.message : describeOtpError(err) });
-      setCode("");
+      setNotice({ tone: "error", text: describeAuthError(err) });
+      setPassword("");
     } finally {
       setLoading(false);
     }
   }
 
-  function onSubmitEmail(e: FormEvent) {
+  /** Emails the admin a reset link. The link returns to /login?mode=reset. */
+  async function sendReset() {
+    const sb = getSupabase();
+    if (!sb) {
+      setNotice({ tone: "error", text: "Supabase is not configured, so password reset is unavailable in demo mode." });
+      return;
+    }
+    const address = checkAdminEmail(email);
+    if (!address) return;
+
+    setLoading(true);
+    setNotice(null);
+    try {
+      const { error } = await sb.auth.resetPasswordForEmail(address, {
+        redirectTo: `${window.location.origin}/login?mode=reset`,
+      });
+      if (error) throw error;
+      setNotice({
+        tone: "success",
+        text: "Reset link sent. Open it on this device, then choose your new password. The link expires after one hour.",
+      });
+    } catch (err) {
+      setNotice({ tone: "error", text: describeAuthError(err) });
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function setNewPasswordNow(e: FormEvent) {
     e.preventDefault();
-    sendCode();
+    const sb = getSupabase();
+    if (!sb) return;
+    if (newPassword.length < MIN_PASSWORD) {
+      setNotice({ tone: "error", text: `Use at least ${MIN_PASSWORD} characters. A longer passphrase is safer.` });
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setNotice({ tone: "error", text: "The two passwords do not match." });
+      return;
+    }
+    setLoading(true);
+    setNotice(null);
+    try {
+      const { data: sessionData } = await sb.auth.getSession();
+      if (!sessionData.session || !isAdminEmail(sessionData.session.user.email)) {
+        throw new Error("Open the reset link from the admin email first.");
+      }
+      const { error } = await sb.auth.updateUser({ password: newPassword });
+      if (error) throw error;
+      setNotice({ tone: "success", text: "Password saved. Opening the dashboard…" });
+      router.replace("/dashboard");
+    } catch (err) {
+      setNotice({ tone: "error", text: err instanceof Error ? err.message : "Could not save the password." });
+    } finally {
+      setLoading(false);
+    }
   }
 
   return (
@@ -156,14 +199,18 @@ export function AuthForm() {
           <div className="card p-7 sm:p-8">
             <div className="mb-6 flex flex-col items-center text-center">
               <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-brand-50 text-brand-600 dark:bg-brand-950/60 dark:text-brand-400">
-                <ShieldCheck className="h-6 w-6" />
+                {view === "reset-set" ? <KeyRound className="h-6 w-6" /> : <ShieldCheck className="h-6 w-6" />}
               </span>
-              <h1 className="mt-4 text-xl font-semibold tracking-tight text-gray-900 dark:text-white">Admin sign in</h1>
-              <p className="mt-2 text-sm text-gray-500 dark:text-slate-400">{ADMIN_ONLY_NOTICE}</p>
+              <h1 className="mt-4 text-xl font-semibold tracking-tight text-gray-900 dark:text-white">
+                {view === "reset-set" ? "Choose a new admin password" : "Admin sign in"}
+              </h1>
+              <p className="mt-2 text-sm text-gray-500 dark:text-slate-400">
+                {view === "reset-set" ? "Set the password you will use to sign in from now on." : ADMIN_ONLY_NOTICE}
+              </p>
             </div>
 
-            {step === "email" ? (
-              <form onSubmit={onSubmitEmail} className="space-y-4">
+            {view === "signin" && (
+              <form onSubmit={signIn} className="space-y-4">
                 <div>
                   <label className="label" htmlFor="email">Admin email</label>
                   <div className="relative">
@@ -172,7 +219,7 @@ export function AuthForm() {
                       id="email"
                       type="email"
                       required
-                      autoComplete="email"
+                      autoComplete="username"
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       placeholder="admin@yourcompany.com"
@@ -180,59 +227,98 @@ export function AuthForm() {
                     />
                   </div>
                 </div>
-                <button type="submit" disabled={loading || !configured || !adminReady} className="btn-primary w-full py-2.5">
-                  {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRight className="h-4 w-4" />}
-                  Email me a sign-in code
-                </button>
-              </form>
-            ) : (
-              <form onSubmit={verifyCode} className="space-y-4">
-                <div className="rounded-lg bg-gray-50 px-3.5 py-2.5 text-sm text-gray-600 dark:bg-slate-800/60 dark:text-slate-300">
-                  Code sent to <span className="font-medium text-gray-900 dark:text-white">{email}</span>
-                </div>
                 <div>
-                  <label className="label" htmlFor="otp">One-time code</label>
+                  <label className="label" htmlFor="password">Password</label>
                   <div className="relative">
-                    <KeyRound className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-gray-400" />
+                    <Lock className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-gray-400" />
                     <input
-                      id="otp"
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                      maxLength={8}
+                      id="password"
+                      type={showPassword ? "text" : "password"}
                       required
-                      value={code}
-                      onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 8))}
-                      placeholder="Enter code"
-                      className="input pl-9 text-center font-mono text-lg tracking-[0.35em] tabular-nums"
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="••••••••••••"
+                      className="input pl-9 pr-10"
                     />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      className="absolute right-2 top-2 rounded-md p-1 text-gray-400 hover:text-gray-600 dark:hover:text-slate-300"
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                    >
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
                   </div>
                 </div>
-                <button type="submit" disabled={loading || !CODE_RE.test(code)} className="btn-primary w-full py-2.5">
-                  {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
-                  Verify and sign in
+                <button type="submit" disabled={loading || !configured || !adminReady} className="btn-primary w-full py-2.5">
+                  {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRight className="h-4 w-4" />}
+                  Sign in
                 </button>
-                <div className="flex items-center justify-between text-xs">
-                  <button
-                    type="button"
-                    onClick={() => sendCode(email)}
-                    disabled={loading || cooldown > 0}
-                    className="font-medium text-brand-600 hover:underline disabled:text-gray-400 disabled:no-underline dark:text-brand-400"
-                  >
-                    {cooldown > 0 ? `Resend code in ${cooldown}s` : "Resend code"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setStep("email");
-                      setCode("");
-                      setNotice(null);
-                    }}
-                    className="text-gray-500 hover:text-gray-700 dark:text-slate-400 dark:hover:text-slate-200"
-                  >
-                    Use a different email
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={sendReset}
+                  disabled={loading || !configured || !adminReady}
+                  className="btn-secondary w-full py-2.5"
+                >
+                  <KeyRound className="h-4 w-4" />
+                  Set / Reset Admin Password
+                </button>
+                <p className="text-center text-xs text-gray-500 dark:text-slate-400">
+                  Enter your admin email first. The reset link is sent only to that address.
+                </p>
               </form>
+            )}
+
+            {view === "reset-set" && hasRecovery === false && (
+              <div className="space-y-4 text-center">
+                <p className="text-sm text-gray-600 dark:text-slate-300">
+                  This page needs the reset link from your admin email. Request a new link from the sign-in page.
+                </p>
+                <Link href="/login" className="btn-primary w-full py-2.5">Back to sign in</Link>
+              </div>
+            )}
+
+            {view === "reset-set" && hasRecovery === true && (
+              <form onSubmit={setNewPasswordNow} className="space-y-4">
+                <div>
+                  <label className="label" htmlFor="new-password">New password</label>
+                  <input
+                    id="new-password"
+                    type="password"
+                    required
+                    minLength={MIN_PASSWORD}
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    className="input"
+                    placeholder={`At least ${MIN_PASSWORD} characters`}
+                  />
+                </div>
+                <div>
+                  <label className="label" htmlFor="confirm-password">Confirm new password</label>
+                  <input
+                    id="confirm-password"
+                    type="password"
+                    required
+                    minLength={MIN_PASSWORD}
+                    autoComplete="new-password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    className="input"
+                  />
+                </div>
+                <button type="submit" disabled={loading} className="btn-primary w-full py-2.5">
+                  {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+                  Save password
+                </button>
+              </form>
+            )}
+
+            {view === "reset-set" && hasRecovery === null && (
+              <div className="flex items-center justify-center gap-2 py-6 text-sm text-gray-500 dark:text-slate-400">
+                <Loader2 className="h-4 w-4 animate-spin" /> Checking your reset link…
+              </div>
             )}
 
             {notice && (
@@ -270,7 +356,7 @@ export function AuthForm() {
           </div>
 
           <p className="mt-5 text-center text-xs text-gray-500 dark:text-slate-400">
-            Sign-in codes are sent by email on every login. Public sign-up is disabled.
+            Public sign-up is disabled. Viewers open private brief links and never sign in.
           </p>
           <p className="mt-4 text-center text-sm text-gray-500 dark:text-slate-400">
             <Link href="/" className="transition hover:text-brand-600 dark:hover:text-brand-400">

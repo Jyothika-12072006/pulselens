@@ -26,6 +26,10 @@ export interface Analysis {
   share_token: string;
   is_shared: boolean;
   access_pin: string | null;
+  /** When true, visitors must give a name and work email before the brief opens. */
+  require_checkin: boolean;
+  /** Up to three numbered recommendations written by the analyst. */
+  analyst_recommendations: string[];
   view_count: number;
   last_viewed_at: string | null;
   quality_summary: Record<string, unknown>;
@@ -77,6 +81,7 @@ export interface PublicBrief {
   found: boolean;
   requires_checkin?: boolean;
   requires_pin?: boolean;
+  requires_identity?: boolean;
   pin_invalid?: boolean;
   company_name?: string;
   title?: string;

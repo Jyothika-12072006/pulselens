@@ -8,7 +8,15 @@ import * as api from "@/lib/api";
 import { formatDateTime, initials, timeAgo } from "@/lib/format";
 
 /** Admin-only log of everyone who unlocked this brief. */
-export function WhoViewed({ analysisId, viewCount }: { analysisId: string; viewCount: number }) {
+export function WhoViewed({
+  analysisId,
+  viewCount,
+  requireCheckin,
+}: {
+  analysisId: string;
+  viewCount: number;
+  requireCheckin: boolean;
+}) {
   const [views, setViews] = useState<BriefView[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -54,7 +62,11 @@ export function WhoViewed({ analysisId, viewCount }: { analysisId: string; viewC
         <p className="px-5 py-6 text-sm text-red-600 dark:text-red-400">{error}</p>
       ) : views.length === 0 ? (
         <p className="px-5 py-8 text-center text-sm text-gray-500 dark:text-slate-400">
-          No viewers yet. Share the private link and each check-in will appear here.
+          {requireCheckin
+            ? "No viewers yet. Share the private link and each check-in will appear here."
+            : viewCount > 0
+            ? "Views are counted, but names are not collected while visitor check-in is off. Turn it on in Share & Settings to record who opens the brief."
+            : "No views yet. Share the private link to start counting."}
         </p>
       ) : (
         <div className="overflow-x-auto">

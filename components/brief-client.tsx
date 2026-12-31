@@ -24,36 +24,45 @@ import { ChangeRequestsDrawer, RequestChangeModal } from "./brief-requests";
 
 const PIN_RE = /^\d{4}$/;
 
+/** What a visitor has unlocked with. Empty strings mean "no identity / no PIN". */
+const NO_ACCESS: ViewerIdentity = { name: "", email: "", company: "", pin: "" };
+
+/**
+ * Opens a brief. The visitor identity is sent only when a name and email are
+ * present, so the server logs a view for identified visitors only.
+ */
+async function openBrief(token: string, access: ViewerIdentity): Promise<PublicBrief> {
+  const sb = getSupabase();
+  if (!sb) throw new Error("Supabase is not configured.");
+  const name = access.name.trim();
+  const email = access.email.trim().toLowerCase();
+  const identity =
+    name && EMAIL_RE.test(email)
+      ? { name, email, company: access.company, device: detectDeviceType() }
+      : null;
+  return api.fetchPublicBrief(sb, token, access.pin || null, identity);
+}
+
 export function BriefClient({ token }: { token: string }) {
   const [brief, setBrief] = useState<PublicBrief | null>(null);
-  const [viewer, setViewer] = useState<ViewerIdentity | null>(null);
+  const [access, setAccess] = useState<ViewerIdentity | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [requests, setRequests] = useState<ViewerChangeRequest[]>([]);
   const [requestsLoading, setRequestsLoading] = useState(false);
+  const [requestsError, setRequestsError] = useState<string | null>(null);
+  const [drawerEmail, setDrawerEmail] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const started = useRef(false);
   const demo = !isSupabaseConfigured;
 
-  // Check-in form state
+  // Gate form state (only the fields the brief asks for are shown)
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [pin, setPin] = useState("");
   const [checkinError, setCheckinError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-
-  /** Opens the brief for a visitor. Logs one view on success; the RPC only logs valid visitors. */
-  async function unlockWith(details: ViewerIdentity): Promise<PublicBrief> {
-    const sb = getSupabase();
-    if (!sb) throw new Error("Supabase is not configured.");
-    return api.fetchPublicBrief(sb, token, details.pin, {
-      name: details.name,
-      email: details.email,
-      company: details.company,
-      device: detectDeviceType(),
-    });
-  }
 
   useEffect(() => {
     if (started.current) return;
@@ -68,22 +77,22 @@ export function BriefClient({ token }: { token: string }) {
           return;
         }
 
-        // Returning visitor in this tab: re-open without asking again.
+        // One call. With both toggles off this opens the brief immediately and counts the view.
+        // A remembered visitor (this tab only) is re-admitted the same way.
         const remembered = loadViewer(token);
-        if (remembered) {
-          const data = await unlockWith(remembered);
-          if (data.found && !data.requires_checkin) {
-            setViewer(remembered);
-            setBrief(data);
-            return;
-          }
-          clearViewer(token);
-          setCheckinError(data.pin_invalid ? "The PIN has changed. Please enter the current PIN." : null);
-          if (data.found) setBrief(data);
+        const data = await openBrief(token, remembered ?? NO_ACCESS);
+        if (data.found && !data.requires_checkin) {
+          const current = remembered ?? NO_ACCESS;
+          setAccess(current);
+          setDrawerEmail(current.email);
+          setBrief(data);
           return;
         }
 
-        const data = await api.fetchPublicBrief(sb, token, null, null);
+        if (remembered) {
+          clearViewer(token);
+          setCheckinError(data.pin_invalid ? "The PIN has changed. Enter the current PIN." : null);
+        }
         setBrief(data);
       } catch (e) {
         setError(e instanceof Error ? e.message : "Could not load this brief.");
@@ -91,35 +100,46 @@ export function BriefClient({ token }: { token: string }) {
         setLoading(false);
       }
     })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
   async function checkIn(e: FormEvent) {
     e.preventDefault();
     if (!brief) return;
-    const cleanName = name.trim();
+    const needsIdentity = Boolean(brief.requires_identity);
+    const needsPin = Boolean(brief.requires_pin);
     const cleanEmail = email.trim().toLowerCase();
-    if (!cleanName) return setCheckinError("Please enter your name.");
-    if (!EMAIL_RE.test(cleanEmail)) return setCheckinError("Please enter a valid work email address.");
-    if (brief.requires_pin && !PIN_RE.test(pin)) return setCheckinError("Enter the 4-digit access PIN.");
 
-    const identity: ViewerIdentity = {
-      name: cleanName,
-      email: cleanEmail,
-      company: companyFromEmail(cleanEmail),
-      pin: brief.requires_pin ? pin : null,
+    if (needsIdentity) {
+      if (!name.trim()) return setCheckinError("Please enter your name.");
+      if (!EMAIL_RE.test(cleanEmail)) return setCheckinError("Please enter a valid work email address.");
+    }
+    if (needsPin && !PIN_RE.test(pin)) return setCheckinError("Enter the 4-digit access PIN.");
+
+    const details: ViewerIdentity = {
+      name: needsIdentity ? name.trim() : "",
+      email: needsIdentity ? cleanEmail : "",
+      company: needsIdentity ? companyFromEmail(cleanEmail) : "",
+      pin: needsPin ? pin : "",
     };
+
     setSubmitting(true);
     setCheckinError(null);
     try {
-      const data = await unlockWith(identity);
+      const data = await openBrief(token, details);
       if (!data.found || data.requires_checkin) {
-        setCheckinError(data.pin_invalid ? "That PIN is not correct. Please try again." : "Please check your name and work email.");
         if (data.pin_invalid) setPin("");
+        setCheckinError(
+          data.pin_invalid
+            ? "That PIN is not correct. Please try again."
+            : needsIdentity
+            ? "Please check your name and work email."
+            : "That PIN is not correct."
+        );
         return;
       }
-      saveViewer(token, identity);
-      setViewer(identity);
+      saveViewer(token, details);
+      setAccess(details);
+      setDrawerEmail(details.email);
       setBrief(data);
     } catch (err) {
       setCheckinError(err instanceof Error ? err.message : "Could not open the brief.");
@@ -128,26 +148,24 @@ export function BriefClient({ token }: { token: string }) {
     }
   }
 
-  async function refreshRequests() {
+  async function lookupRequests(lookupEmail: string) {
     const sb = getSupabase();
-    if (!sb || !viewer) return;
+    if (!sb || !access) return;
     setRequestsLoading(true);
+    setRequestsError(null);
     try {
-      setRequests(await api.getViewerChangeRequests(sb, token, viewer.pin, viewer.email));
-    } catch {
-      /* keep what we have */
+      setRequests(await api.getViewerChangeRequests(sb, token, access.pin || null, lookupEmail));
+    } catch (err) {
+      setRequestsError(err instanceof Error ? err.message : "Could not load your requests.");
     } finally {
       setRequestsLoading(false);
     }
   }
 
-  // Seed the drawer list from the unlock payload, then keep it fresh.
+  // Seed the drawer list from the unlock payload when the brief opens.
   useEffect(() => {
     if (brief?.change_requests) setRequests(brief.change_requests);
   }, [brief]);
-
-  const requestLabel = viewer?.name ?? "";
-  const emailLabel = viewer?.email ?? "";
 
   return (
     <div className="min-h-screen bg-gray-50 dark:bg-slate-950">
@@ -162,9 +180,9 @@ export function BriefClient({ token }: { token: string }) {
             <span className="text-sm font-semibold tracking-tight">PulseLens</span>
           </Link>
           <div className="flex items-center gap-2">
-            {viewer && (
+            {access?.name && (
               <span className="hidden items-center gap-1.5 text-xs text-gray-500 sm:inline-flex dark:text-slate-400">
-                <UserCheck className="h-3.5 w-3.5" /> {requestLabel}
+                <UserCheck className="h-3.5 w-3.5" /> {access.name}
               </span>
             )}
             <ThemeToggle compact />
@@ -206,22 +224,28 @@ export function BriefClient({ token }: { token: string }) {
                 {brief.company_name ? `Brief for ${brief.company_name}` : brief.title}
               </h1>
               <p className="mt-2 text-sm text-gray-500 dark:text-slate-400">
-                Tell us who you are to open the brief. The owner can see who viewed it.
+                {brief.requires_identity
+                  ? "Tell us who you are to open the brief. The owner can see who viewed it."
+                  : "Enter the access PIN to open this brief."}
               </p>
             </div>
 
             <div className="mt-6 space-y-4">
-              <div>
-                <label className="label" htmlFor="ci-name">Your name</label>
-                <input id="ci-name" autoComplete="name" className="input" value={name} onChange={(e) => setName(e.target.value)} maxLength={120} required />
-              </div>
-              <div>
-                <label className="label" htmlFor="ci-email">Work email</label>
-                <input id="ci-email" type="email" autoComplete="email" className="input" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" maxLength={254} required />
-                {EMAIL_RE.test(email.trim()) && (
-                  <p className="mt-1 text-xs text-gray-500 dark:text-slate-400">Company: {companyFromEmail(email.trim().toLowerCase())}</p>
-                )}
-              </div>
+              {brief.requires_identity && (
+                <>
+                  <div>
+                    <label className="label" htmlFor="ci-name">Your name</label>
+                    <input id="ci-name" autoComplete="name" className="input" value={name} onChange={(e) => setName(e.target.value)} maxLength={120} required />
+                  </div>
+                  <div>
+                    <label className="label" htmlFor="ci-email">Work email</label>
+                    <input id="ci-email" type="email" autoComplete="email" className="input" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" maxLength={254} required />
+                    {EMAIL_RE.test(email.trim()) && (
+                      <p className="mt-1 text-xs text-gray-500 dark:text-slate-400">Company: {companyFromEmail(email.trim().toLowerCase())}</p>
+                    )}
+                  </div>
+                </>
+              )}
 
               {brief.requires_pin && (
                 <div>
@@ -248,9 +272,11 @@ export function BriefClient({ token }: { token: string }) {
               {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRight className="h-4 w-4" />}
               Open brief
             </button>
-            <p className="mt-4 text-center text-xs text-gray-500 dark:text-slate-400">
-              Your details are shared with the brief owner, and this tab remembers you until it is closed.
-            </p>
+            {brief.requires_identity && (
+              <p className="mt-4 text-center text-xs text-gray-500 dark:text-slate-400">
+                The owner sees your name and email. This tab remembers you until it is closed.
+              </p>
+            )}
           </form>
         </Centered>
       )}
@@ -260,32 +286,36 @@ export function BriefClient({ token }: { token: string }) {
           brief={brief}
           demo={demo}
           requestCount={requests.length}
-          canRequest={!demo && !!viewer}
           onRequestChange={() => setModalOpen(true)}
           onOpenRequests={() => {
             setDrawerOpen(true);
-            refreshRequests();
+            if (drawerEmail) lookupRequests(drawerEmail);
           }}
         />
       )}
 
-      {viewer && (
+      {access && !demo && (
         <>
           <RequestChangeModal
             open={modalOpen}
             onClose={() => setModalOpen(false)}
             token={token}
-            pin={viewer.pin}
-            defaultName={viewer.name}
-            defaultEmail={emailLabel}
-            onSubmitted={(req) => setRequests((prev) => [req, ...prev])}
+            pin={access.pin || null}
+            defaultName={access.name}
+            defaultEmail={access.email}
+            onSubmitted={(req, submittedEmail) => {
+              setRequests((prev) => [req, ...prev]);
+              setDrawerEmail(submittedEmail);
+            }}
           />
           <ChangeRequestsDrawer
             open={drawerOpen}
             onClose={() => setDrawerOpen(false)}
             requests={requests}
             loading={requestsLoading}
-            onRefresh={refreshRequests}
+            error={requestsError}
+            initialEmail={drawerEmail}
+            onLookup={lookupRequests}
           />
         </>
       )}
@@ -297,14 +327,12 @@ function BriefView({
   brief,
   demo,
   requestCount,
-  canRequest,
   onRequestChange,
   onOpenRequests,
 }: {
   brief: PublicBrief;
   demo: boolean;
   requestCount: number;
-  canRequest: boolean;
   onRequestChange: () => void;
   onOpenRequests: () => void;
 }) {
@@ -314,6 +342,7 @@ function BriefView({
   const strengths = buildStrengths(rows);
   const painPoints = buildPainPoints(rows);
   const isSpend = analysis.dataset_type === "personal";
+  const recommendations = (analysis.analyst_recommendations ?? []).filter((r) => r.trim());
 
   return (
     <main className="mx-auto max-w-6xl px-4 pb-16 pt-8 sm:px-6 print-full">
@@ -334,7 +363,7 @@ function BriefView({
             <MessagesSquare className="h-4 w-4" />
             Change Requests{requestCount > 0 ? ` (${requestCount})` : ""}
           </button>
-          <button onClick={onRequestChange} className="btn-secondary" disabled={!canRequest}>
+          <button onClick={onRequestChange} className="btn-secondary" disabled={demo}>
             <MessageSquarePlus className="h-4 w-4" />
             Request a Change
           </button>
@@ -351,11 +380,28 @@ function BriefView({
         </div>
       )}
 
-      {analysis.analyst_note && (
+      {(analysis.analyst_note || recommendations.length > 0) && (
         <section className="relative mt-7 overflow-hidden rounded-2xl border border-brand-200 bg-gradient-to-br from-brand-50 to-white p-6 shadow-card dark:border-brand-900/60 dark:from-brand-950/60 dark:to-slate-900">
           <Quote className="absolute right-5 top-5 h-10 w-10 text-brand-200 dark:text-brand-900" />
           <p className="text-xs font-semibold uppercase tracking-wider text-brand-700 dark:text-brand-300">Analyst key takeaway</p>
-          <p className="mt-2 max-w-3xl text-base leading-relaxed text-gray-800 sm:text-lg dark:text-slate-100">{analysis.analyst_note}</p>
+          {analysis.analyst_note && (
+            <p className="mt-2 max-w-3xl text-base leading-relaxed text-gray-800 sm:text-lg dark:text-slate-100">{analysis.analyst_note}</p>
+          )}
+          {recommendations.length > 0 && (
+            <div className="mt-6">
+              <p className="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-slate-400">Recommended next steps</p>
+              <ol className="mt-3 space-y-3">
+                {recommendations.map((r, i) => (
+                  <li key={i} className="flex items-start gap-3">
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-brand-600 text-sm font-semibold tabular-nums text-white">
+                      {i + 1}
+                    </span>
+                    <span className="pt-0.5 text-sm leading-relaxed text-gray-800 sm:text-base dark:text-slate-100">{r}</span>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
         </section>
       )}
 
@@ -385,7 +431,7 @@ function BriefView({
           <span className="h-1.5 w-1.5 rounded-full bg-brand-500" />
           Analyzed &amp; built with PulseLens
         </span>
-        <span className="text-xs">Read-only executive view · Private link · Views are logged for the owner</span>
+        <span className="text-xs">Private brief · Views counted</span>
       </footer>
     </main>
   );

@@ -35,7 +35,7 @@ export function RequestChangeModal({
   pin: string | null;
   defaultName: string;
   defaultEmail: string;
-  onSubmitted: (request: ViewerChangeRequest) => void;
+  onSubmitted: (request: ViewerChangeRequest, email: string) => void;
 }) {
   const [name, setName] = useState(defaultName);
   const [email, setEmail] = useState(defaultEmail);
@@ -76,7 +76,7 @@ export function RequestChangeModal({
         category,
         change: change.trim(),
       });
-      onSubmitted(request);
+      onSubmitted(request, email.trim().toLowerCase());
       setDone(true);
       setChange("");
     } catch (err) {
@@ -191,15 +191,25 @@ export function ChangeRequestsDrawer({
   onClose,
   requests,
   loading,
-  onRefresh,
+  error,
+  initialEmail,
+  onLookup,
 }: {
   open: boolean;
   onClose: () => void;
   requests: ViewerChangeRequest[];
   loading: boolean;
-  onRefresh: () => void;
+  error: string | null;
+  initialEmail: string;
+  onLookup: (email: string) => void;
 }) {
+  const [email, setEmail] = useState(initialEmail);
+  useEffect(() => {
+    if (open) setEmail(initialEmail);
+  }, [open, initialEmail]);
+
   if (!open) return null;
+  const emailValid = EMAIL_RE.test(email.trim());
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-gray-900/40 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Change requests">
       <button type="button" className="absolute inset-0 cursor-default" aria-label="Close" onClick={onClose} />
@@ -209,14 +219,28 @@ export function ChangeRequestsDrawer({
             <h2 className="text-base font-semibold text-gray-900 dark:text-white">Change Requests</h2>
             <p className="text-xs text-gray-500 dark:text-slate-400">Your requests and the analyst&apos;s responses.</p>
           </div>
-          <div className="flex items-center gap-1">
-            <button onClick={onRefresh} className="btn-ghost p-2" aria-label="Refresh" disabled={loading}>
+          <button onClick={onClose} className="btn-ghost p-2" aria-label="Close">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="border-b border-gray-200 px-5 py-4 dark:border-slate-800">
+          <label className="label" htmlFor="rq-email">Email used for your requests</label>
+          <div className="flex gap-2">
+            <input
+              id="rq-email"
+              type="email"
+              className="input"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@company.com"
+            />
+            <button onClick={() => onLookup(email.trim().toLowerCase())} disabled={loading || !emailValid} className="btn-secondary shrink-0">
               {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-            </button>
-            <button onClick={onClose} className="btn-ghost p-2" aria-label="Close">
-              <X className="h-4 w-4" />
+              Show
             </button>
           </div>
+          {error && <p className="mt-2 text-xs text-red-600 dark:text-red-400">{error}</p>}
         </div>
 
         <div className="flex-1 space-y-3 overflow-y-auto p-5">
