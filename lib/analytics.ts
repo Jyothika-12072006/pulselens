@@ -62,10 +62,7 @@ export function computeOverview(
   };
 }
 
-export function buildTimeSeries(
-  rows: AnalysisRow[],
-  _datasetType?: "reviews" | "personal"
-): TimePoint[] {
+export function buildTimeSeries(rows: AnalysisRow[]): TimePoint[] {
   const bucket = new Map<string, { count: number; sum: number; values: number[] }>();
 
   for (const r of rows) {

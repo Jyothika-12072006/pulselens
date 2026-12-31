@@ -21,6 +21,7 @@ import { getSupabase, isSupabaseConfigured } from "@/lib/supabase";
 import * as api from "@/lib/api";
 import { formatDateTime, timeAgo } from "@/lib/format";
 import { InsightBoard } from "./insight-board";
+import { WhoViewed } from "./who-viewed";
 
 export function AnalysisDetail({
   analysis,
@@ -306,6 +307,9 @@ export function AnalysisDetail({
           </div>
         )}
       </section>
+
+      {/* Who viewed this brief */}
+      <WhoViewed analysisId={analysis.id} viewCount={analysis.view_count} />
 
       {/* Analytics */}
       {loadingRows && rows.length === 0 ? (

@@ -18,14 +18,18 @@ import {
   Trash2,
   Wallet,
 } from "lucide-react";
-import type { Analysis, AnalysisRow } from "@/lib/types";
+import type { Analysis, AnalysisRow, ChangeRequest } from "@/lib/types";
 import { getSupabase, isSupabaseConfigured } from "@/lib/supabase";
 import * as api from "@/lib/api";
 import { getDemoAnalyses } from "@/lib/demo-data";
 import { timeAgo } from "@/lib/format";
+import { isAdminEmail } from "@/lib/admin";
 import { ThemeToggle } from "./ThemeToggle";
 import { UploadStudio } from "./upload-studio";
 import { AnalysisDetail } from "./analysis-detail";
+import { AdminInbox, NotificationBell } from "./admin-inbox";
+
+const INBOX_POLL_MS = 20_000;
 
 export function DashboardClient() {
   const router = useRouter();
@@ -38,6 +42,8 @@ export function DashboardClient() {
   const [seeding, setSeeding] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [changeRequests, setChangeRequests] = useState<ChangeRequest[]>([]);
+  const [inboxOpen, setInboxOpen] = useState(false);
 
   const loadAnalyses = useCallback(async () => {
     const sb = getSupabase();
@@ -60,6 +66,23 @@ export function DashboardClient() {
     }
   }, []);
 
+  const loadRequests = useCallback(async () => {
+    const sb = getSupabase();
+    if (!sb) return;
+    try {
+      setChangeRequests(await api.listChangeRequests(sb));
+    } catch {
+      /* transient: the bell keeps its last known count */
+    }
+  }, []);
+
+  /** Only the admin may stay on /dashboard. Anyone else is signed out and sent to /login. */
+  const expelNonAdmin = useCallback(async () => {
+    const sb = getSupabase();
+    if (sb) await sb.auth.signOut();
+    router.replace("/login");
+  }, [router]);
+
   useEffect(() => {
     const sb = getSupabase();
     if (!sb) {
@@ -69,22 +92,42 @@ export function DashboardClient() {
     let active = true;
     sb.auth.getSession().then(({ data }) => {
       if (!active) return;
-      if (!data.session) {
-        router.replace("/login");
+      if (!data.session || !isAdminEmail(data.session.user.email)) {
+        expelNonAdmin();
         return;
       }
       loadAnalyses();
+      loadRequests();
     });
     const {
       data: { subscription },
     } = sb.auth.onAuthStateChange((_event, session) => {
-      if (!session) router.replace("/login");
+      if (!session || !isAdminEmail(session.user.email)) expelNonAdmin();
     });
     return () => {
       active = false;
       subscription.unsubscribe();
     };
-  }, [router, loadAnalyses]);
+  }, [loadAnalyses, loadRequests, expelNonAdmin]);
+
+  // Live-ish inbox: refresh the pending count on an interval and when the tab regains focus.
+  useEffect(() => {
+    if (!isSupabaseConfigured) return;
+    const tick = () => {
+      if (document.visibilityState === "visible") loadRequests();
+    };
+    const id = window.setInterval(tick, INBOX_POLL_MS);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [loadRequests]);
+
+  const pendingCount = changeRequests.filter((r) => r.status === "pending").length;
+  const bell = isSupabaseConfigured ? (
+    <NotificationBell pending={pendingCount} onOpen={() => setInboxOpen(true)} />
+  ) : null;
 
   const selected = useMemo(
     () => analyses.find((a) => a.id === selectedId) ?? null,
@@ -202,6 +245,7 @@ export function DashboardClient() {
           seeding={seeding}
           onSignOut={handleSignOut}
           demo={!configured}
+          bell={bell}
         />
       </aside>
 
@@ -215,6 +259,7 @@ export function DashboardClient() {
         </div>
         <div className="flex items-center gap-1">
           <ThemeToggle compact />
+          {bell}
           <button onClick={handleSeed} className="btn-ghost p-2" title="Load sample datasets">
             {seeding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
           </button>
@@ -286,6 +331,16 @@ export function DashboardClient() {
           }}
         />
       )}
+
+      {isSupabaseConfigured && (
+        <AdminInbox
+          open={inboxOpen}
+          requests={changeRequests}
+          analyses={analyses}
+          onClose={() => setInboxOpen(false)}
+          onChanged={loadRequests}
+        />
+      )}
     </div>
   );
 }
@@ -300,6 +355,7 @@ function SidebarContent({
   seeding,
   onSignOut,
   demo,
+  bell,
 }: {
   companyBriefs: Analysis[];
   personalTrackers: Analysis[];
@@ -310,6 +366,7 @@ function SidebarContent({
   seeding: boolean;
   onSignOut: () => void;
   demo: boolean;
+  bell: React.ReactNode;
 }) {
   return (
     <>
@@ -366,10 +423,13 @@ function SidebarContent({
             Demo mode · local data
           </div>
         )}
-        <button onClick={onSignOut} className="btn-ghost w-full justify-start">
-          <LogOut className="h-4 w-4" />
-          Sign Out
-        </button>
+        <div className="flex items-center gap-2">
+          <button onClick={onSignOut} className="btn-ghost flex-1 justify-start">
+            <LogOut className="h-4 w-4" />
+            Sign Out
+          </button>
+          {bell}
+        </div>
       </div>
     </>
   );

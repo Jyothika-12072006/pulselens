@@ -88,9 +88,9 @@ export function LandingClient() {
   const { isDark } = useTheme();
 
   const preview = useMemo(() => {
-    const { analysis, rows } = getDemoAnalyses();
+    const { rows } = getDemoAnalyses();
     const overview = computeOverview(rows);
-    const series = buildTimeSeries(rows, analysis.dataset_type).slice(-14);
+    const series = buildTimeSeries(rows).slice(-14);
     return { overview, series };
   }, []);
 

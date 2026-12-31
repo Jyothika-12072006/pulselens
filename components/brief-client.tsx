@@ -2,25 +2,58 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
-import { AlertTriangle, ArrowRight, Loader2, Lock, Printer, Quote, ShieldAlert } from "lucide-react";
-import type { PublicBrief } from "@/lib/types";
+import { AlertTriangle, ArrowRight, Loader2, Lock, MessageSquarePlus, MessagesSquare, Printer, Quote, ShieldAlert, UserCheck } from "lucide-react";
+import type { PublicBrief, ViewerChangeRequest } from "@/lib/types";
 import { getSupabase, isSupabaseConfigured } from "@/lib/supabase";
 import * as api from "@/lib/api";
 import { getDemoBrief } from "@/lib/demo-data";
 import { formatDate } from "@/lib/format";
 import { buildPainPoints, buildStrengths } from "@/lib/analytics";
+import {
+  EMAIL_RE,
+  clearViewer,
+  companyFromEmail,
+  detectDeviceType,
+  loadViewer,
+  saveViewer,
+  type ViewerIdentity,
+} from "@/lib/viewer";
 import { InsightBoard } from "./insight-board";
 import { ThemeToggle } from "./ThemeToggle";
+import { ChangeRequestsDrawer, RequestChangeModal } from "./brief-requests";
+
+const PIN_RE = /^\d{4}$/;
 
 export function BriefClient({ token }: { token: string }) {
   const [brief, setBrief] = useState<PublicBrief | null>(null);
+  const [viewer, setViewer] = useState<ViewerIdentity | null>(null);
   const [loading, setLoading] = useState(true);
-  const [pin, setPin] = useState("");
-  const [pinError, setPinError] = useState<string | null>(null);
-  const [unlocking, setUnlocking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [requests, setRequests] = useState<ViewerChangeRequest[]>([]);
+  const [requestsLoading, setRequestsLoading] = useState(false);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const started = useRef(false);
   const demo = !isSupabaseConfigured;
+
+  // Check-in form state
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [pin, setPin] = useState("");
+  const [checkinError, setCheckinError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  /** Opens the brief for a visitor. Logs one view on success; the RPC only logs valid visitors. */
+  async function unlockWith(details: ViewerIdentity): Promise<PublicBrief> {
+    const sb = getSupabase();
+    if (!sb) throw new Error("Supabase is not configured.");
+    return api.fetchPublicBrief(sb, token, details.pin, {
+      name: details.name,
+      email: details.email,
+      company: details.company,
+      device: detectDeviceType(),
+    });
+  }
 
   useEffect(() => {
     if (started.current) return;
@@ -31,10 +64,26 @@ export function BriefClient({ token }: { token: string }) {
         if (!sb) {
           const data = getDemoBrief(null);
           const isDemoToken = data.analysis?.share_token === token || token === "demotoken000000000000";
-          setBrief(isDemoToken ? data : { found: false });
+          setBrief(isDemoToken ? { ...data, requires_checkin: false, requires_pin: false } : { found: false });
           return;
         }
-        const data = await api.fetchPublicBrief(sb, token, null);
+
+        // Returning visitor in this tab: re-open without asking again.
+        const remembered = loadViewer(token);
+        if (remembered) {
+          const data = await unlockWith(remembered);
+          if (data.found && !data.requires_checkin) {
+            setViewer(remembered);
+            setBrief(data);
+            return;
+          }
+          clearViewer(token);
+          setCheckinError(data.pin_invalid ? "The PIN has changed. Please enter the current PIN." : null);
+          if (data.found) setBrief(data);
+          return;
+        }
+
+        const data = await api.fetchPublicBrief(sb, token, null, null);
         setBrief(data);
       } catch (e) {
         setError(e instanceof Error ? e.message : "Could not load this brief.");
@@ -42,31 +91,63 @@ export function BriefClient({ token }: { token: string }) {
         setLoading(false);
       }
     })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token]);
 
-  async function unlock(e: FormEvent) {
+  async function checkIn(e: FormEvent) {
     e.preventDefault();
-    if (!/^\d{4}$/.test(pin)) {
-      setPinError("Enter the 4-digit access PIN.");
-      return;
-    }
-    setUnlocking(true);
-    setPinError(null);
+    if (!brief) return;
+    const cleanName = name.trim();
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanName) return setCheckinError("Please enter your name.");
+    if (!EMAIL_RE.test(cleanEmail)) return setCheckinError("Please enter a valid work email address.");
+    if (brief.requires_pin && !PIN_RE.test(pin)) return setCheckinError("Enter the 4-digit access PIN.");
+
+    const identity: ViewerIdentity = {
+      name: cleanName,
+      email: cleanEmail,
+      company: companyFromEmail(cleanEmail),
+      pin: brief.requires_pin ? pin : null,
+    };
+    setSubmitting(true);
+    setCheckinError(null);
     try {
-      const sb = getSupabase();
-      const data = sb ? await api.fetchPublicBrief(sb, token, pin) : getDemoBrief(pin);
-      if (data.requires_pin) {
-        setPinError("That PIN is not correct. Please try again.");
-        setPin("");
-      } else {
-        setBrief(data);
+      const data = await unlockWith(identity);
+      if (!data.found || data.requires_checkin) {
+        setCheckinError(data.pin_invalid ? "That PIN is not correct. Please try again." : "Please check your name and work email.");
+        if (data.pin_invalid) setPin("");
+        return;
       }
+      saveViewer(token, identity);
+      setViewer(identity);
+      setBrief(data);
     } catch (err) {
-      setPinError(err instanceof Error ? err.message : "Could not verify PIN.");
+      setCheckinError(err instanceof Error ? err.message : "Could not open the brief.");
     } finally {
-      setUnlocking(false);
+      setSubmitting(false);
     }
   }
+
+  async function refreshRequests() {
+    const sb = getSupabase();
+    if (!sb || !viewer) return;
+    setRequestsLoading(true);
+    try {
+      setRequests(await api.getViewerChangeRequests(sb, token, viewer.pin, viewer.email));
+    } catch {
+      /* keep what we have */
+    } finally {
+      setRequestsLoading(false);
+    }
+  }
+
+  // Seed the drawer list from the unlock payload, then keep it fresh.
+  useEffect(() => {
+    if (brief?.change_requests) setRequests(brief.change_requests);
+  }, [brief]);
+
+  const requestLabel = viewer?.name ?? "";
+  const emailLabel = viewer?.email ?? "";
 
   return (
     <div className="min-h-screen bg-gray-50 dark:bg-slate-950">
@@ -80,7 +161,14 @@ export function BriefClient({ token }: { token: string }) {
             </span>
             <span className="text-sm font-semibold tracking-tight">PulseLens</span>
           </Link>
-          <ThemeToggle compact />
+          <div className="flex items-center gap-2">
+            {viewer && (
+              <span className="hidden items-center gap-1.5 text-xs text-gray-500 sm:inline-flex dark:text-slate-400">
+                <UserCheck className="h-3.5 w-3.5" /> {requestLabel}
+              </span>
+            )}
+            <ThemeToggle compact />
+          </div>
         </div>
       </header>
 
@@ -106,59 +194,120 @@ export function BriefClient({ token }: { token: string }) {
         </Centered>
       )}
 
-      {!loading && brief?.found && brief.requires_pin && (
+      {!loading && brief?.found && brief.requires_checkin && (
         <Centered>
-          <form onSubmit={unlock} className="card w-full max-w-md p-8 text-center">
-            <span className="mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-brand-50 text-brand-600 dark:bg-brand-950/60 dark:text-brand-400">
-              <Lock className="h-6 w-6" />
-            </span>
-            <p className="text-xs font-semibold uppercase tracking-wider text-brand-600 dark:text-brand-400">Private Insight Brief</p>
-            <h1 className="mt-2 text-xl font-semibold tracking-tight text-gray-900 dark:text-white">
-              Private Insight Brief for {brief.company_name || brief.title}
-            </h1>
-            <p className="mt-2 text-sm text-gray-500 dark:text-slate-400">Enter 4-digit Access PIN</p>
-
-            <div className="mt-6 flex justify-center gap-2.5" aria-hidden>
-              {[0, 1, 2, 3].map((i) => (
-                <span
-                  key={i}
-                  className={`flex h-12 w-11 items-center justify-center rounded-xl border text-lg font-semibold tabular-nums ${
-                    pin[i] ? "border-brand-500 text-gray-900 dark:text-white" : "border-gray-300 text-gray-300 dark:border-slate-700 dark:text-slate-600"
-                  }`}
-                >
-                  {pin[i] ? "•" : ""}
-                </span>
-              ))}
+          <form onSubmit={checkIn} className="card w-full max-w-md p-7 sm:p-8">
+            <div className="text-center">
+              <span className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-brand-50 text-brand-600 dark:bg-brand-950/60 dark:text-brand-400">
+                <Lock className="h-6 w-6" />
+              </span>
+              <p className="text-xs font-semibold uppercase tracking-wider text-brand-600 dark:text-brand-400">Private Insight Brief</p>
+              <h1 className="mt-2 text-xl font-semibold tracking-tight text-gray-900 dark:text-white">
+                {brief.company_name ? `Brief for ${brief.company_name}` : brief.title}
+              </h1>
+              <p className="mt-2 text-sm text-gray-500 dark:text-slate-400">
+                Tell us who you are to open the brief. The owner can see who viewed it.
+              </p>
             </div>
-            <input
-              autoFocus
-              inputMode="numeric"
-              autoComplete="one-time-code"
-              maxLength={4}
-              value={pin}
-              onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, 4))}
-              className="sr-only"
-              aria-label="4-digit access PIN"
-            />
-            <PinPad value={pin} onChange={setPin} />
 
-            {pinError && <p className="mt-4 text-sm text-red-600 dark:text-red-400">{pinError}</p>}
-            <button type="submit" disabled={unlocking || pin.length !== 4} className="btn-primary mt-6 w-full py-2.5">
-              {unlocking ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRight className="h-4 w-4" />}
-              Unlock brief
+            <div className="mt-6 space-y-4">
+              <div>
+                <label className="label" htmlFor="ci-name">Your name</label>
+                <input id="ci-name" autoComplete="name" className="input" value={name} onChange={(e) => setName(e.target.value)} maxLength={120} required />
+              </div>
+              <div>
+                <label className="label" htmlFor="ci-email">Work email</label>
+                <input id="ci-email" type="email" autoComplete="email" className="input" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" maxLength={254} required />
+                {EMAIL_RE.test(email.trim()) && (
+                  <p className="mt-1 text-xs text-gray-500 dark:text-slate-400">Company: {companyFromEmail(email.trim().toLowerCase())}</p>
+                )}
+              </div>
+
+              {brief.requires_pin && (
+                <div>
+                  <label className="label" htmlFor="ci-pin">Access PIN</label>
+                  <input
+                    id="ci-pin"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={4}
+                    value={pin}
+                    onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                    className="input text-center font-mono text-lg tracking-[0.5em] tabular-nums"
+                    placeholder="• • • •"
+                    required
+                  />
+                  <PinPad value={pin} onChange={setPin} />
+                </div>
+              )}
+            </div>
+
+            {checkinError && <p className="mt-4 text-sm text-red-600 dark:text-red-400">{checkinError}</p>}
+
+            <button type="submit" disabled={submitting} className="btn-primary mt-6 w-full py-2.5">
+              {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRight className="h-4 w-4" />}
+              Open brief
             </button>
+            <p className="mt-4 text-center text-xs text-gray-500 dark:text-slate-400">
+              Your details are shared with the brief owner, and this tab remembers you until it is closed.
+            </p>
           </form>
         </Centered>
       )}
 
-      {!loading && brief?.found && !brief.requires_pin && brief.analysis && (
-        <BriefView brief={brief} demo={demo} />
+      {!loading && brief?.found && !brief.requires_checkin && brief.analysis && (
+        <BriefView
+          brief={brief}
+          demo={demo}
+          requestCount={requests.length}
+          canRequest={!demo && !!viewer}
+          onRequestChange={() => setModalOpen(true)}
+          onOpenRequests={() => {
+            setDrawerOpen(true);
+            refreshRequests();
+          }}
+        />
+      )}
+
+      {viewer && (
+        <>
+          <RequestChangeModal
+            open={modalOpen}
+            onClose={() => setModalOpen(false)}
+            token={token}
+            pin={viewer.pin}
+            defaultName={viewer.name}
+            defaultEmail={emailLabel}
+            onSubmitted={(req) => setRequests((prev) => [req, ...prev])}
+          />
+          <ChangeRequestsDrawer
+            open={drawerOpen}
+            onClose={() => setDrawerOpen(false)}
+            requests={requests}
+            loading={requestsLoading}
+            onRefresh={refreshRequests}
+          />
+        </>
       )}
     </div>
   );
 }
 
-function BriefView({ brief, demo }: { brief: PublicBrief; demo: boolean }) {
+function BriefView({
+  brief,
+  demo,
+  requestCount,
+  canRequest,
+  onRequestChange,
+  onOpenRequests,
+}: {
+  brief: PublicBrief;
+  demo: boolean;
+  requestCount: number;
+  canRequest: boolean;
+  onRequestChange: () => void;
+  onOpenRequests: () => void;
+}) {
   const analysis = brief.analysis!;
   const rows = brief.rows ?? [];
   const company = analysis.company_name || "your team";
@@ -177,13 +326,23 @@ function BriefView({ brief, demo }: { brief: PublicBrief; demo: boolean }) {
             Live Customer Insight Brief prepared for {company}
           </h1>
           <p className="mt-1.5 text-sm text-gray-500 dark:text-slate-400">
-            {analysis.title} · Updated {formatDate(analysis.updated_at)} · {brief.analysis?.view_count ?? 0} views
+            {analysis.title} · Updated {formatDate(analysis.updated_at)}
           </p>
         </div>
-        <button onClick={() => window.print()} className="btn-primary no-print self-start sm:self-auto">
-          <Printer className="h-4 w-4" />
-          Print / Save PDF Brief
-        </button>
+        <div className="no-print flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <button onClick={onOpenRequests} className="btn-secondary" disabled={demo}>
+            <MessagesSquare className="h-4 w-4" />
+            Change Requests{requestCount > 0 ? ` (${requestCount})` : ""}
+          </button>
+          <button onClick={onRequestChange} className="btn-secondary" disabled={!canRequest}>
+            <MessageSquarePlus className="h-4 w-4" />
+            Request a Change
+          </button>
+          <button onClick={() => window.print()} className="btn-primary">
+            <Printer className="h-4 w-4" />
+            Print / Save PDF Brief
+          </button>
+        </div>
       </div>
 
       {demo && (
@@ -226,7 +385,7 @@ function BriefView({ brief, demo }: { brief: PublicBrief; demo: boolean }) {
           <span className="h-1.5 w-1.5 rounded-full bg-brand-500" />
           Analyzed &amp; built with PulseLens
         </span>
-        <span className="text-xs">Read-only executive view · No login required</span>
+        <span className="text-xs">Read-only executive view · Private link · Views are logged for the owner</span>
       </footer>
     </main>
   );

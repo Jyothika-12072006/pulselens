@@ -33,14 +33,57 @@ export interface Analysis {
   updated_at: string;
 }
 
+export type ChangeCategory =
+  | "Data Update"
+  | "Filter / Scope"
+  | "Note Correction"
+  | "Add New Dataset";
+
+export type ChangeStatus = "pending" | "approved" | "rejected";
+
+/** One visitor who unlocked a brief (admin-only table). */
+export interface BriefView {
+  id: string;
+  analysis_id: string;
+  viewer_name: string;
+  viewer_email: string;
+  viewer_company: string;
+  device_type: string;
+  viewed_at: string;
+}
+
+/** A viewer's proposed change to a shared brief (admin-only table). */
+export interface ChangeRequest {
+  id: string;
+  analysis_id: string;
+  requester_name: string;
+  requester_email: string;
+  request_category: ChangeCategory;
+  requested_change: string;
+  status: ChangeStatus;
+  admin_response: string;
+  created_at: string;
+  reviewed_at: string | null;
+}
+
+/** The subset of a change request that viewers are allowed to see. */
+export type ViewerChangeRequest = Pick<
+  ChangeRequest,
+  "id" | "request_category" | "requested_change" | "status" | "admin_response" | "created_at" | "reviewed_at"
+>;
+
 /** Payload returned by the get_public_brief RPC. */
 export interface PublicBrief {
   found: boolean;
+  requires_checkin?: boolean;
   requires_pin?: boolean;
+  pin_invalid?: boolean;
   company_name?: string;
   title?: string;
   analysis?: Analysis;
   rows?: AnalysisRow[];
+  change_requests?: ViewerChangeRequest[];
+  viewer?: { name: string; email: string };
 }
 
 export interface QualitySummary {

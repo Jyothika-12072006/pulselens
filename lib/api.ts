@@ -2,12 +2,21 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type {
   Analysis,
   AnalysisRow,
+  BriefView,
+  ChangeCategory,
+  ChangeRequest,
+  ChangeStatus,
   DatasetType,
   PublicBrief,
   QualitySummary,
+  ViewerChangeRequest,
 } from "./types";
 import { makeShareToken } from "./format";
 import { toRowPayload, type CleanRecord } from "./csv";
+
+/* ------------------------------------------------------------------ */
+/* Admin reads/writes (RLS: admin email + owner only)                  */
+/* ------------------------------------------------------------------ */
 
 export async function listAnalyses(sb: SupabaseClient): Promise<Analysis[]> {
   const { data, error } = await sb
@@ -114,18 +123,140 @@ export async function deleteAnalysis(
   if (error) throw error;
 }
 
+/** Every viewer log entry the admin can see (newest first, capped). */
+export async function listBriefViews(sb: SupabaseClient): Promise<BriefView[]> {
+  const { data, error } = await sb
+    .from("brief_views")
+    .select("*")
+    .order("viewed_at", { ascending: false })
+    .limit(2000);
+  if (error) throw error;
+  return (data as BriefView[]) ?? [];
+}
+
+/** Viewer log for one analysis (newest first). */
+export async function listBriefViewsFor(
+  sb: SupabaseClient,
+  analysisId: string
+): Promise<BriefView[]> {
+  const { data, error } = await sb
+    .from("brief_views")
+    .select("*")
+    .eq("analysis_id", analysisId)
+    .order("viewed_at", { ascending: false })
+    .limit(500);
+  if (error) throw error;
+  return (data as BriefView[]) ?? [];
+}
+
+/** Every change request across all analyses the admin owns. */
+export async function listChangeRequests(
+  sb: SupabaseClient
+): Promise<ChangeRequest[]> {
+  const { data, error } = await sb
+    .from("change_requests")
+    .select("*")
+    .order("created_at", { ascending: false })
+    .limit(1000);
+  if (error) throw error;
+  return (data as ChangeRequest[]) ?? [];
+}
+
+export async function reviewChangeRequest(
+  sb: SupabaseClient,
+  id: string,
+  status: Exclude<ChangeStatus, "pending">,
+  adminResponse: string
+): Promise<void> {
+  const { error } = await sb
+    .from("change_requests")
+    .update({
+      status,
+      admin_response: adminResponse.trim(),
+      reviewed_at: new Date().toISOString(),
+    })
+    .eq("id", id);
+  if (error) throw error;
+}
+
+/* ------------------------------------------------------------------ */
+/* Viewer RPCs (anon-safe; validated server-side by token + PIN)        */
+/* ------------------------------------------------------------------ */
+
+export interface ViewerDetails {
+  name: string;
+  email: string;
+  company: string;
+  device: string;
+}
+
+/**
+ * Passing null viewer details returns only the check-in prompt and logs nothing.
+ * Passing valid details unlocks the brief and records one view.
+ */
 export async function fetchPublicBrief(
   sb: SupabaseClient,
   token: string,
-  pin?: string | null
+  pin: string | null,
+  viewer: ViewerDetails | null
 ): Promise<PublicBrief> {
   const { data, error } = await sb.rpc("get_public_brief", {
     p_token: token,
     p_pin: pin ?? null,
+    p_viewer_name: viewer?.name ?? null,
+    p_viewer_email: viewer?.email ?? null,
+    p_viewer_company: viewer?.company ?? null,
+    p_device_type: viewer?.device ?? "Desktop",
   });
   if (error) throw error;
   return (data as PublicBrief) ?? { found: false };
 }
+
+export interface SubmitChangeInput {
+  token: string;
+  pin: string | null;
+  name: string;
+  email: string;
+  category: ChangeCategory;
+  change: string;
+}
+
+export async function submitChangeRequest(
+  sb: SupabaseClient,
+  input: SubmitChangeInput
+): Promise<ViewerChangeRequest> {
+  const { data, error } = await sb.rpc("submit_change_request", {
+    p_token: input.token,
+    p_pin: input.pin ?? null,
+    p_requester_name: input.name,
+    p_requester_email: input.email,
+    p_request_category: input.category,
+    p_requested_change: input.change,
+  });
+  if (error) throw error;
+  const result = data as { ok: boolean; request: ViewerChangeRequest };
+  return result.request;
+}
+
+/** Refreshes a viewer's own request statuses without logging another view. */
+export async function getViewerChangeRequests(
+  sb: SupabaseClient,
+  token: string,
+  pin: string | null,
+  email: string
+): Promise<ViewerChangeRequest[]> {
+  const { data, error } = await sb.rpc("get_viewer_change_requests", {
+    p_token: token,
+    p_pin: pin ?? null,
+    p_viewer_email: email,
+  });
+  if (error) throw error;
+  return (data as ViewerChangeRequest[]) ?? [];
+}
+
+/* ------------------------------------------------------------------ */
+/* Sample data                                                         */
+/* ------------------------------------------------------------------ */
 
 export async function seedSampleDatasets(
   sb: SupabaseClient,

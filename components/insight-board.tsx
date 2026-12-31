@@ -63,7 +63,7 @@ export function InsightBoard({ rows, datasetType, mode, exportName = "pulselens-
   const ratingDist = useMemo(() => buildRatingDistribution(filtered), [filtered]);
 
   const series: TimePoint[] = useMemo(() => {
-    if (!isSpend) return buildTimeSeries(filtered, datasetType);
+    if (!isSpend) return buildTimeSeries(filtered);
     // Personal trackers: daily spend (sum of amounts per date) with transaction volume.
     const byDate = new Map<string, { count: number; sum: number }>();
     for (const r of filtered) {
@@ -91,7 +91,7 @@ export function InsightBoard({ rows, datasetType, mode, exportName = "pulselens-
         .map(([m, e]) => ({ date: m, label: m, count: e.count, avg: Math.round(e.sum) }));
     }
     return points;
-  }, [filtered, isSpend, datasetType]);
+  }, [filtered, isSpend]);
 
   const totalSpend = useMemo(
     () => filtered.reduce((sum, r) => sum + Number(r.rating_or_amount || 0), 0),
