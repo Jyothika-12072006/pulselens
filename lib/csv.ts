@@ -6,7 +6,7 @@ import type {
   RawRecord,
   Sentiment,
 } from "./types";
-import { analyzeSentiment, extractKeywords } from "./sentiment";
+import { analyzeSentiment, extractKeywords, reviewSentiment } from "./sentiment";
 import { categorizeReview, GENERAL_TOPIC } from "./topics";
 
 /* ------------------------------------------------------------------ */
@@ -324,13 +324,6 @@ function normalizeText(text: string): string {
   return t;
 }
 
-/** Star rating → sentiment, used when the lexicon finds no signal in a review. */
-function sentimentFromRating(rating: number): Sentiment {
-  if (rating >= 4) return "positive";
-  if (rating <= 2) return "negative";
-  return "neutral";
-}
-
 /**
  * Cleans and enriches raw rows. For `reviews` datasets:
  * - Rows with no Category column are assigned a topic by keyword rules.
@@ -360,9 +353,9 @@ export function cleanRecords(
     if (seen.has(key)) continue;
     seen.add(key);
 
-    const lexicon = analyzeSentiment(text);
-    const sentiment: Sentiment =
-      isReviews && lexicon.score === 0 ? sentimentFromRating(value) : lexicon.sentiment;
+    const sentiment: Sentiment = isReviews
+      ? reviewSentiment(text, value)
+      : analyzeSentiment(text).sentiment;
 
     const category =
       collapse(r.category) || (isReviews ? categorizeReview(text) : GENERAL_TOPIC);
