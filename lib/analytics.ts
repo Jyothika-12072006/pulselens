@@ -174,9 +174,16 @@ export function buildStrengths(rows: AnalysisRow[]): Insight[] {
   );
 }
 
+/** Pain points come only from reviews rated 3★ or lower that read as negative, so 4–5★ praise never appears. */
 export function buildPainPoints(rows: AnalysisRow[]): Insight[] {
+  const pool = rows.filter(
+    (r) =>
+      r.rating_or_amount !== null &&
+      Number(r.rating_or_amount) <= 3 &&
+      r.sentiment === "negative"
+  );
   return topPhrasesBySentiment(
-    rows.map((r) => ({ body_text: r.body_text, sentiment: r.sentiment })),
+    pool.map((r) => ({ body_text: r.body_text, sentiment: r.sentiment })),
     "negative",
     3
   );

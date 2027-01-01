@@ -181,6 +181,29 @@ export function analyzeSentiment(text: string): SentimentResult {
   return { sentiment, score: Math.round(score * 100) / 100, positiveHits, negativeHits };
 }
 
+/** Star rating → sentiment. Used when a review's text gives no signal. */
+export function sentimentFromRating(rating: number): Sentiment {
+  if (rating >= 4) return "positive";
+  if (rating <= 2) return "negative";
+  return "neutral";
+}
+
+/**
+ * Final sentiment for a `reviews` row, with the star rating as a guard:
+ * - no lexicon signal (score 0) → sentiment from the rating
+ * - 4★ / 5★ is never negative: positive, or neutral when the text is strongly negative
+ * - 1★ / 2★ is never positive: negative
+ * - 3★ follows the text
+ */
+export function reviewSentiment(text: string, rating: number | null): Sentiment {
+  const base = analyzeSentiment(text);
+  if (rating === null) return base.sentiment;
+  if (base.score === 0) return sentimentFromRating(rating);
+  if (rating >= 4 && base.sentiment === "negative") return base.score <= -2 ? "neutral" : "positive";
+  if (rating <= 2 && base.sentiment === "positive") return "negative";
+  return base.sentiment;
+}
+
 /**
  * Sentiment polarity of a stored trigger term ("good", "no issues", "third class").
  * Returns null for anything that is not a lexicon trigger, such as "time" or "every".
